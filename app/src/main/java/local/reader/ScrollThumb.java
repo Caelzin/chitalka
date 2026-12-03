@@ -60,7 +60,7 @@ final class ScrollThumb extends View {
         float top = thumbTop(max, length);
         float right = getWidth() - dp(4);
         paint.setColor(isPressed() ? Color.rgb(157, 143, 121) : Color.rgb(204, 190, 167));
-        canvas.drawRoundRect(right - dp(12), top, right, top + length, dp(6), dp(6), paint);
+        canvas.drawRoundRect(right - dp(10), top, right, top + length, dp(5), dp(5), paint);
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {

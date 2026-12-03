@@ -18,6 +18,7 @@ import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -62,6 +63,12 @@ public final class ReaderActivity extends Activity {
     private String script;
     private boolean ready;
     private boolean bookmarkPreview;
+    private static final long MAX_IMPORT_BYTES = 100 * 1024 * 1024L;
+    private FileObserver copyObserver;
+    private boolean copyLossShown;
+    private Relink pendingRelink;
+
+    private record Relink(Selection selection, JSONObject bookmark) {}
     private JSONObject requestedMark;
 
     private record LibraryMark(Selection selection, JSONObject position, int index) {}
@@ -77,19 +84,27 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private record Selection(String source, String file, String name, String entry) {
+    private record Selection(String source, String file, String name, String entry, String libraryKey) {
+        Selection(String source, String file, String name, String entry) {
+            this(source, file, name, entry, "");
+        }
+
+        Selection withEntry(String selectedEntry) {
+            return new Selection(source, file, name, selectedEntry, libraryKey);
+        }
+
         static Selection fromJson(JSONObject json) throws JSONException {
             return new Selection(json.getString("source"), json.getString("file"),
-                    json.getString("name"), json.isNull("entry") ? null : json.getString("entry"));
+                    json.getString("name"), json.isNull("entry") ? null : json.getString("entry"), json.optString("key"));
         }
 
         JSONObject toJson() throws JSONException {
             return new JSONObject().put("source", source).put("file", file)
-                    .put("name", name).put("entry", entry == null ? JSONObject.NULL : entry);
+                    .put("name", name).put("entry", entry == null ? JSONObject.NULL : entry).put("key", libraryKey);
         }
 
         String key() {
-            return source.length() + ":" + source + (entry == null ? "" : entry);
+            return libraryKey.isEmpty() ? source.length() + ":" + source + (entry == null ? "" : entry) : libraryKey;
         }
         String label() {
             String label = entry == null ? name : entry;
@@ -100,6 +115,14 @@ public final class ReaderActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         store = getSharedPreferences("reader", MODE_PRIVATE);
+        if (state != null && state.containsKey("relink")) {
+            try {
+                pendingRelink = new Relink(Selection.fromJson(new JSONObject(state.getString("relink"))),
+                        state.containsKey("relinkMark") ? new JSONObject(state.getString("relinkMark")) : null);
+            } catch (JSONException exception) {
+                log().record("Ошибка восстановления выбора файла", exception);
+            }
+        }
         try (InputStream input = getAssets().open("reader.js")) {
             script = new String(input.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException exception) {
@@ -200,8 +223,10 @@ public final class ReaderActivity extends Activity {
         setContentView(root);
         setControls();
 
+        recoverInterruptedDeletions();
         renderLibrary();
-        if (store.getBoolean("reading", true)) {
+        observeLocalCopies();
+        if (pendingRelink == null && store.getBoolean("reading", true)) {
             try {
                 JSONObject saved = new JSONObject(store.getString("last", "{}"));
                 if (saved.has("file")) load(Selection.fromJson(saved), false);
@@ -271,7 +296,7 @@ public final class ReaderActivity extends Activity {
     private void loadMissingLibraryDetails() {
         List<Selection> missing = new ArrayList<>();
         for (Selection selection : libraryBooks()) {
-            if (!store.contains("details:" + selection.key())) missing.add(selection);
+            if (localCopy(selection).isFile() && !store.contains("details:" + selection.key())) missing.add(selection);
         }
         if (missing.isEmpty()) return;
         worker.execute(() -> {
@@ -279,7 +304,7 @@ public final class ReaderActivity extends Activity {
                 String key = "details:" + selection.key();
                 if (store.contains(key)) continue;
                 try {
-                    Book parsed = Book.read(new File(getFilesDir(), selection.file()), selection.name(), selection.entry());
+                    Book parsed = Book.read(localCopy(selection), selection.name(), selection.entry());
                     store.edit().putString(key, bookDetailsJson(parsed.details)).apply();
                 } catch (IOException | JSONException | RuntimeException exception) {
                     log().record("Ошибка чтения сведений о книге", exception);
@@ -327,12 +352,81 @@ public final class ReaderActivity extends Activity {
     }
 
     private void showDeleteBook(Selection selection) {
-        new AlertDialog.Builder(this).setItems(new String[]{"Удалить из списка"}, (dialog, index) -> {
+        new AlertDialog.Builder(this).setItems(new String[]{"Удалить из списка"}, (dialog, index) ->
+                deleteLibraryBook(selection)).show();
+    }
+
+    private void deleteLibraryBook(Selection selection) {
+        if (!open.isEnabled()) return;
+        File copy = localCopy(selection);
+        File staged = new File(getFilesDir(), selection.file() + ".deleting");
+        try {
+            JSONArray remaining = new JSONArray();
+            for (Selection book : libraryBooks()) {
+                if (!book.key().equals(selection.key())) remaining.put(book.toJson());
+            }
             Set<String> hidden = hiddenBooks();
-            hidden.add(selection.key());
-            store.edit().putStringSet("hiddenBooks", hidden).apply();
+            hidden.remove(selection.key());
+            SharedPreferences.Editor edit = store.edit().putString("library", remaining.toString())
+                    .putStringSet("hiddenBooks", hidden).remove("marks:" + selection.key())
+                    .remove("details:" + selection.key());
+            JSONObject last = new JSONObject(store.getString("last", "{}"));
+            if (last.has("file") && Selection.fromJson(last).key().equals(selection.key())) {
+                edit.remove("last").putBoolean("reading", false);
+            }
+            if (copy.exists()) Files.move(copy.toPath(), staged.toPath());
+            if (!edit.commit()) {
+                if (staged.exists()) Files.move(staged.toPath(), copy.toPath());
+                throw new IOException("Не удалось сохранить изменения библиотеки");
+            }
+            if (staged.exists()) Files.delete(staged.toPath());
             renderLibrary();
-        }).show();
+        } catch (IOException | JSONException exception) {
+            log().record("Ошибка удаления книги", exception);
+            renderLibrary();
+            new AlertDialog.Builder(this).setTitle("Не удалось удалить копию")
+                    .setMessage(exception.getLocalizedMessage()).setPositiveButton("ОК", null).show();
+        }
+    }
+
+    private File localCopy(Selection selection) {
+        return new File(getFilesDir(), selection.file());
+    }
+
+    private void observeLocalCopies() {
+        copyObserver = new FileObserver(getFilesDir(), FileObserver.DELETE | FileObserver.MOVED_FROM | FileObserver.ATTRIB) {
+            @Override public void onEvent(int event, String path) {
+                runOnUiThread(() -> {
+                    if (current != null && current.file().equals(path)) checkCurrentCopy();
+                });
+            }
+        };
+        copyObserver.startWatching();
+    }
+
+    private void checkCurrentCopy() {
+        if (isDestroyed() || current == null || copyLossShown) return;
+        File file = localCopy(current);
+        if (file.isFile() && file.canRead()) return;
+        copyLossShown = true;
+        Toast.makeText(this, "Копия книги недоступна. Открытый текст можно дочитать.", Toast.LENGTH_LONG).show();
+    }
+
+    private void recoverInterruptedDeletions() {
+        File[] stagedFiles = getFilesDir().listFiles((dir, name) -> name.endsWith(".deleting"));
+        if (stagedFiles == null) return;
+        Set<String> existing = new HashSet<>();
+        for (Selection selection : libraryBooks()) existing.add(selection.file());
+        for (File staged : stagedFiles) {
+            String name = staged.getName().substring(0, staged.getName().length() - ".deleting".length());
+            try {
+                File original = new File(getFilesDir(), name);
+                if (existing.contains(name) && !original.exists()) Files.move(staged.toPath(), original.toPath());
+                else Files.delete(staged.toPath());
+            } catch (IOException exception) {
+                log().record("Ошибка восстановления удаления книги", exception);
+            }
+        }
     }
 
     private void showDeleteBookmark(Selection selection, int index, Runnable update) {
@@ -410,6 +504,14 @@ public final class ReaderActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putInt("libraryTab", libraryTab);
+        if (pendingRelink != null) {
+            try {
+                state.putString("relink", pendingRelink.selection().toJson().toString());
+                if (pendingRelink.bookmark() != null) state.putString("relinkMark", pendingRelink.bookmark().toString());
+            } catch (JSONException exception) {
+                log().record("Ошибка сохранения выбора файла", exception);
+            }
+        }
     }
 
     private int dp(int value) {
@@ -471,43 +573,73 @@ public final class ReaderActivity extends Activity {
     }
 
     private void pickBook() {
+        pickBook(null);
+    }
+
+    private void pickBook(Relink relink) {
+        pendingRelink = relink;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         intent.setType("*/*");
         startActivityForResult(intent, OPEN_BOOK);
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == OPEN_BOOK && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            importBook(data.getData());
+        if (requestCode != OPEN_BOOK) return;
+        Relink relink = pendingRelink;
+        pendingRelink = null;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if ((data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+                // A provider can grant access for this import only.
+            }
+        }
+        importBook(uri, relink);
+    }
+
+    private void copySource(Uri uri, File file) throws IOException {
+        try (InputStream input = getContentResolver().openInputStream(uri);
+             OutputStream output = new FileOutputStream(file)) {
+            if (input == null) throw new IOException("Файл недоступен");
+            Book.copy(input, output, MAX_IMPORT_BYTES);
         }
     }
 
-    private void importBook(Uri uri) {
+    private void importBook(Uri uri, Relink relink) {
         open.setEnabled(false);
+        requestedMark = relink == null ? null : relink.bookmark();
         worker.execute(() -> {
             File file = new File(getFilesDir(), UUID.randomUUID().toString());
             try {
                 String name = fileName(uri);
                 boolean zip = name.toLowerCase(Locale.ROOT).endsWith(".zip");
                 if (!zip && !Book.supported(name)) throw new IOException("Откройте EPUB, FB2, HTML, TXT или ZIP");
-                try (InputStream input = getContentResolver().openInputStream(uri);
-                     OutputStream output = new FileOutputStream(file)) {
-                    if (input == null) throw new IOException("Файл недоступен");
-                    Book.copy(input, output, 100 * 1024 * 1024L);
-                }
-                Selection selection = new Selection(uri.toString(), file.getName(), name, null);
+                copySource(uri, file);
+                String key = relink == null ? "" : relink.selection().key();
+                Selection selection = new Selection(uri.toString(), file.getName(), name, null, key);
                 if (zip) {
                     List<String> entries = Book.entries(file);
                     if (entries.isEmpty()) throw new IOException("В архиве нет поддерживаемых книг");
-                    runOnUiThread(() -> selectEntry(selection, entries));
+                    String oldEntry = relink == null ? null : relink.selection().entry();
+                    if (oldEntry != null && entries.contains(oldEntry)) {
+                        runOnUiThread(() -> load(selection.withEntry(oldEntry), true));
+                    } else {
+                        runOnUiThread(() -> selectEntry(selection, entries));
+                    }
                 } else {
                     runOnUiThread(() -> load(selection, true));
                 }
             } catch (IOException | RuntimeException exception) {
                 file.delete();
-                runOnUiThread(() -> failed(exception));
+                runOnUiThread(() -> {
+                    if (relink == null) failed(exception);
+                    else unavailable(relink.selection(), relink.bookmark(), exception);
+                });
             }
         });
     }
@@ -522,21 +654,22 @@ public final class ReaderActivity extends Activity {
 
     private void selectEntry(Selection selection, List<String> entries) {
         if (isDestroyed() || isFinishing()) {
-            new File(getFilesDir(), selection.file()).delete();
+            localCopy(selection).delete();
             return;
         }
         if (entries.size() == 1) {
-            load(new Selection(selection.source(), selection.file(), selection.name(), entries.get(0)), true);
+            load(selection.withEntry(entries.get(0)), true);
             return;
         }
         AlertDialog dialog = listDialog("Книги в ZIP", entries.toArray(new String[0]), index ->
-                load(new Selection(selection.source(), selection.file(), selection.name(), entries.get(index)), true));
+                load(selection.withEntry(entries.get(index)), true));
         dialog.setOnCancelListener(window -> cancelImport(selection));
         dialog.show();
     }
 
     private void cancelImport(Selection selection) {
-        new File(getFilesDir(), selection.file()).delete();
+        requestedMark = null;
+        localCopy(selection).delete();
         open.setEnabled(true);
     }
 
@@ -546,10 +679,16 @@ public final class ReaderActivity extends Activity {
             return;
         }
         open.setEnabled(false);
+        JSONObject bookmark = requestedMark;
         worker.execute(() -> {
-            File file = new File(getFilesDir(), selection.file());
+            File file = localCopy(selection);
             try {
-                Book parsed = Book.read(file, selection.name(), selection.entry());
+                Book parsed;
+                if (imported) {
+                    parsed = Book.read(file, selection.name(), selection.entry());
+                } else {
+                    parsed = readOrRestore(selection);
+                }
                 runOnUiThread(() -> {
                     if (isDestroyed() || isFinishing()) {
                         if (imported) file.delete();
@@ -559,9 +698,44 @@ public final class ReaderActivity extends Activity {
                 });
             } catch (IOException | RuntimeException exception) {
                 if (imported) file.delete();
-                runOnUiThread(() -> failed(exception));
+                runOnUiThread(() -> {
+                    if (imported && selection.libraryKey().isEmpty()) failed(exception);
+                    else unavailable(selection, bookmark, exception);
+                });
             }
         });
+    }
+
+    private Book readOrRestore(Selection selection) throws IOException {
+        File file = localCopy(selection);
+        try {
+            return Book.read(file, selection.name(), selection.entry());
+        } catch (IOException unreadableCopy) {
+            File replacement = File.createTempFile("restore-", ".book", getFilesDir());
+            try {
+                copySource(Uri.parse(selection.source()), replacement);
+                Book parsed = Book.read(replacement, selection.name(), selection.entry());
+                Files.move(replacement.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                return parsed;
+            } catch (IOException | SecurityException inaccessibleSource) {
+                unreadableCopy.addSuppressed(inaccessibleSource);
+                throw unreadableCopy;
+            } finally {
+                replacement.delete();
+            }
+        }
+    }
+
+    private void unavailable(Selection selection, JSONObject bookmark, Exception exception) {
+        if (isDestroyed() || isFinishing()) return;
+        requestedMark = null;
+        log().record("Копия и исходный файл книги недоступны", exception);
+        open.setEnabled(true);
+        if (current == null) store.edit().putBoolean("reading", false).apply();
+        new AlertDialog.Builder(this).setTitle("Книга недоступна")
+                .setMessage(selection.label() + "\nВыберите файл заново, чтобы открыть книгу с сохранённой позицией и закладками.")
+                .setPositiveButton("Выбрать файл", (dialog, index) -> pickBook(new Relink(selection, bookmark)))
+                .setNegativeButton("Отмена", null).show();
     }
 
     private void failed(Exception exception) {
@@ -579,6 +753,7 @@ public final class ReaderActivity extends Activity {
 
     private void showBook(Selection selection, Book parsed, boolean imported) {
         current = selection;
+        copyLossShown = false;
         book = parsed;
         ready = false;
         handler.removeCallbacks(saveLater);
@@ -875,6 +1050,11 @@ public final class ReaderActivity extends Activity {
         return panel;
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        checkCurrentCopy();
+    }
+
     @Override protected void onPause() {
         handler.removeCallbacks(saveLater);
         capture(false, null);
@@ -882,6 +1062,7 @@ public final class ReaderActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (copyObserver != null) copyObserver.stopWatching();
         if (backRegistered) getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(closeBook);
         handler.removeCallbacks(saveLater);
         worker.shutdown();
