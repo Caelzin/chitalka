@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:name=".ReaderApplication" android:enableOnBackInvokedCallback="false" android:label="Читалка" android:allowBackup="false"
+    <application android:name=".ReaderApplication" android:enableOnBackInvokedCallback="true" android:label="Читалка" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".ReaderActivity" android:exported="true">
             <intent-filter>

@@ -12,6 +12,8 @@ import android.text.TextUtils;
 import android.view.*;
 import android.webkit.*;
 import android.widget.*;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -38,6 +40,13 @@ public final class ReaderActivity extends Activity {
     private Button back;
     private Button diagnostics;
     private LinearLayout library;
+    private LibraryPager libraryPages;
+    private Button booksTab;
+    private Button marksTab;
+    private int libraryTab;
+    private final OnBackInvokedCallback closeBook = this::returnToLibrary;
+    private boolean backRegistered;
+    private boolean closingBook;
     private FrameLayout readerPage;
     private Button contents;
     private Button bookmarks;
@@ -135,8 +144,16 @@ public final class ReaderActivity extends Activity {
         addBookmark = bookButton("Поставить закладку", () -> capture(true, null));
 
         library = new LinearLayout(this);
-        library.setBaselineAligned(false);
+        library.setOrientation(LinearLayout.VERTICAL);
         root.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setBaselineAligned(false);
+        library.addView(tabs, new LinearLayout.LayoutParams(-1, dp(48)));
+        booksTab = libraryTab(tabs, "Книги", 0);
+        marksTab = libraryTab(tabs, "Закладки", 1);
+        libraryPages = new LibraryPager(this, this::selectLibraryTab);
+        library.addView(libraryPages, new LinearLayout.LayoutParams(-1, 0, 1));
+        libraryTab = state == null ? 0 : state.getInt("libraryTab");
         FrameLayout page = readerPage = new FrameLayout(this);
         root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
         reader = new ReaderView(this);
@@ -221,7 +238,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void renderLibrary() {
-        library.removeAllViews();
+        libraryPages.removeAllViews();
         List<Selection> books = libraryBooks();
         List<LibraryMark> allMarks = new ArrayList<>();
         List<String> bookLabels = new ArrayList<>();
@@ -238,28 +255,44 @@ public final class ReaderActivity extends Activity {
         for (LibraryMark mark : allMarks) {
             markLabels.add(mark.selection().label() + "\n" + mark.position().optString("excerpt", "Закладка"));
         }
-        addLibraryColumn("Книги", "Нет книг", bookLabels, index -> openFromLibrary(books.get(index), null));
-        View divider = new View(this);
-        divider.setBackgroundColor(Color.rgb(224, 218, 206));
-        library.addView(divider, new LinearLayout.LayoutParams(dp(1), -1));
-        addLibraryColumn("Закладки", "Нет закладок", markLabels, index -> {
+        addLibraryPage("Нет книг", bookLabels, index -> openFromLibrary(books.get(index), null));
+        addLibraryPage("Нет закладок", markLabels, index -> {
             LibraryMark mark = allMarks.get(index);
             openFromLibrary(mark.selection(), mark.position());
         });
+        selectLibraryTab(libraryTab);
     }
 
-    private void addLibraryColumn(String heading, String empty, List<String> labels, Consumer<Integer> select) {
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        library.addView(column, new LinearLayout.LayoutParams(0, -1, 1));
-        TextView label = new TextView(this);
-        label.setText(heading);
-        label.setTextSize(17);
-        label.setPadding(dp(14), dp(12), dp(8), dp(10));
-        column.addView(label);
+    private Button libraryTab(LinearLayout tabs, String title, int index) {
+        Button tab = button(title, () -> selectLibraryTab(index));
+        tab.setTextSize(17);
+        tabs.addView(tab, new LinearLayout.LayoutParams(0, -1, 1));
+        return tab;
+    }
+
+    private void selectLibraryTab(int index) {
+        if (index < 0 || index >= libraryPages.getChildCount()) return;
+        libraryTab = index;
+        libraryPages.setDisplayedChild(index);
+        styleLibraryTab(booksTab, index == 0);
+        styleLibraryTab(marksTab, index == 1);
+    }
+
+    private void styleLibraryTab(Button tab, boolean active) {
+        tab.setSelected(active);
+        tab.setTypeface(android.graphics.Typeface.DEFAULT, active
+                ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        int background = active ? Color.rgb(242, 235, 222) : PAPER;
+        tab.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(Color.rgb(224, 214, 194)),
+                new android.graphics.drawable.ColorDrawable(background), null));
+        tab.setTextColor(active ? Color.rgb(57, 48, 36) : Color.rgb(92, 83, 70));
+    }
+
+    private void addLibraryPage(String empty, List<String> labels, Consumer<Integer> select) {
         FrameLayout list = scrollingRows(labels.isEmpty() ? new String[]{empty} : labels.toArray(new String[0]),
                 labels.isEmpty() ? null : select, 14);
-        column.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        libraryPages.addView(list, new FrameLayout.LayoutParams(-1, -1));
     }
 
     private void openFromLibrary(Selection selection, JSONObject mark) {
@@ -269,10 +302,12 @@ public final class ReaderActivity extends Activity {
     }
 
     private void returnToLibrary() {
-        if (current == null) return;
+        if (current == null || closingBook) return;
+        closingBook = true;
         store.edit().putBoolean("reading", false).apply();
         handler.removeCallbacks(saveLater);
         capture(false, () -> {
+            closingBook = false;
             current = null;
             book = null;
             ready = false;
@@ -282,9 +317,9 @@ public final class ReaderActivity extends Activity {
         });
     }
 
-    @Override public void onBackPressed() {
-        if (current != null) returnToLibrary();
-        else super.onBackPressed();
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt("libraryTab", libraryTab);
     }
 
     private int dp(int value) {
@@ -311,6 +346,13 @@ public final class ReaderActivity extends Activity {
 
     private void setControls() {
         boolean reading = current != null;
+        if (reading && !backRegistered) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, closeBook);
+            backRegistered = true;
+        } else if (!reading && backRegistered) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(closeBook);
+            backRegistered = false;
+        }
         int visibility = reading ? View.VISIBLE : View.GONE;
         title.setText(reading ? current.label() : "Библиотека");
         bookTools.setVisibility(visibility);
@@ -617,6 +659,7 @@ public final class ReaderActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (backRegistered) getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(closeBook);
         handler.removeCallbacks(saveLater);
         worker.shutdown();
         reader.destroy();
