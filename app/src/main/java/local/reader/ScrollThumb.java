@@ -38,7 +38,7 @@ final class ScrollThumb extends View {
 
     private float thumbLength(int max) {
         float track = trackLength();
-        return Math.min(track, Math.max(dp(28), track * getHeight() / (getHeight() + (float) max)));
+        return Math.min(track, Math.max(dp(84), track * getHeight() / (getHeight() + (float) max)));
     }
 
     private float thumbTop(int max, float length) {
@@ -59,7 +59,7 @@ final class ScrollThumb extends View {
         float length = thumbLength(max);
         float top = thumbTop(max, length);
         float right = getWidth() - dp(4);
-        paint.setColor(isPressed() ? Color.rgb(115, 101, 81) : Color.rgb(161, 146, 124));
+        paint.setColor(isPressed() ? Color.rgb(157, 143, 121) : Color.rgb(204, 190, 167));
         canvas.drawRoundRect(right - dp(12), top, right, top + length, dp(6), dp(6), paint);
     }
 

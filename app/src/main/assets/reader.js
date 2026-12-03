@@ -4,6 +4,10 @@ const blocks = document.querySelectorAll('main > *');
 let fontSize = Number(document.body.dataset.size);
 let pinch = null;
 const range = document.createRange();
+let bookmarkPoints = JSON.parse(document.body.dataset.marks || '[]');
+const gutter = document.createElement('div');
+gutter.setAttribute('aria-hidden', 'true');
+document.body.append(gutter);
 
 function characterRect(block, offset) {
     const node = block.firstChild;
@@ -40,6 +44,35 @@ function goTo(block, offset) {
     window.scrollBy(0, Math.floor(lineTop));
 }
 
+function renderBookmarkMarkers() {
+    const markers = document.createDocumentFragment();
+    const seen = new Set();
+    for (const [index, offset] of bookmarkPoints) {
+        const block = blocks[index];
+        if (!block) continue;
+        const rect = characterRect(block, Math.max(0, Math.min(block.firstChild.length - 1, offset)));
+        const top = Math.round(rect.top + window.scrollY);
+        if (seen.has(top)) continue;
+        seen.add(top);
+        const marker = document.createElement('span');
+        marker.className = 'bookmark-mark';
+        marker.style.top = top + 'px';
+        marker.style.height = rect.height + 'px';
+        markers.append(marker);
+    }
+    gutter.replaceChildren(markers);
+}
+
+function setBookmarkMarkers(points) {
+    bookmarkPoints = points;
+    renderBookmarkMarkers();
+}
+
+function addBookmarkMarker(block, offset) {
+    bookmarkPoints.push([block, offset]);
+    renderBookmarkMarkers();
+}
+
 function snapshot() {
     const [block, offset] = position();
     const excerpt = blocks[block]?.textContent.slice(offset, offset + 100).trim() || '';
@@ -65,6 +98,7 @@ document.addEventListener('touchmove', event => {
     fontSize = size;
     document.body.style.fontSize = size + 'px';
     goTo(...pinch.anchor);
+    renderBookmarkMarkers();
 }, {passive: false});
 
 function endPinch(event) {
@@ -73,3 +107,6 @@ function endPinch(event) {
 document.addEventListener('touchend', endPinch);
 document.addEventListener('touchcancel', endPinch);
 goTo(Number(document.body.dataset.block), Number(document.body.dataset.offset));
+
+renderBookmarkMarkers();
+window.addEventListener('resize', renderBookmarkMarkers);

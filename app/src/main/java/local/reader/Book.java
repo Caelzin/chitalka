@@ -21,6 +21,7 @@ final class Book {
     private static final Set<String> TEXT_HEADING_PREFIXES = Set.of(
             "глава", "часть", "книга", "пролог", "эпилог", "chapter", "part", "prologue", "epilogue");
 
+    final BookDetails details = new BookDetails();
     final List<String> paragraphs = new ArrayList<>();
     final List<Chapter> chapters = new ArrayList<>();
     final Set<Integer> headings = new HashSet<>();
@@ -107,9 +108,12 @@ final class Book {
             }
         } else if (lower.endsWith(".fb2")) {
             Document document = parse(bytes, Parser.xmlParser());
+            details.readFb2(document);
             for (Element body : document.select("FictionBook > body")) walk(body, new StringBuilder(), "");
         } else if (lower.endsWith(".html") || lower.endsWith(".htm")) {
-            walk(parse(bytes, Parser.htmlParser()).body(), new StringBuilder(), "");
+            Document document = parse(bytes, Parser.htmlParser());
+            details.readHtml(document);
+            walk(document.body(), new StringBuilder(), "");
         } else {
             throw new IOException("Формат книги не поддерживается");
         }
@@ -148,11 +152,26 @@ final class Book {
             if (root == null) throw new IOException("Не найдено описание EPUB");
             String packagePath = root.attr("full-path");
             Document manifest = readDocument(zip, packagePath, Parser.xmlParser());
+            details.readEpub(manifest);
             Map<String, Element> items = new HashMap<>();
             Element nav = null;
+            Element cover = null;
             for (Element item : manifest.select("manifest > item")) {
                 items.put(item.id(), item);
-                if (Arrays.asList(item.attr("properties").split("\\s+")).contains("nav")) nav = item;
+                List<String> properties = Arrays.asList(item.attr("properties").split("\\s+"));
+                if (properties.contains("nav")) nav = item;
+                if (properties.contains("cover-image")) cover = item;
+            }
+            if (cover == null) {
+                Element legacyCover = manifest.selectFirst("metadata > meta[name=cover]");
+                if (legacyCover != null) cover = items.get(legacyCover.attr("content"));
+            }
+            if (cover != null && cover.attr("media-type").startsWith("image/")) {
+                try (InputStream stream = open(zip, resolve(packagePath, cover.attr("href")).getPath())) {
+                    details.readCover(stream);
+                } catch (IOException | IllegalArgumentException ignored) {
+                    // A broken optional cover does not prevent opening the book.
+                }
             }
             List<Chapter> spine = new ArrayList<>();
             for (Element ref : manifest.select("spine > itemref")) {
