@@ -14,6 +14,8 @@ import android.webkit.*;
 import android.widget.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -33,6 +35,10 @@ public final class ReaderActivity extends Activity {
     private ScrollThumb bookThumb;
     private TextView title;
     private Button open;
+    private Button back;
+    private Button diagnostics;
+    private LinearLayout library;
+    private FrameLayout readerPage;
     private Button contents;
     private Button bookmarks;
     private Button addBookmark;
@@ -41,6 +47,9 @@ public final class ReaderActivity extends Activity {
     private Book book;
     private String script;
     private boolean ready;
+    private JSONObject requestedMark;
+
+    private record LibraryMark(Selection selection, JSONObject position) {}
 
     private static final class ReaderView extends WebView {
         ReaderView(Context context) {
@@ -53,6 +62,16 @@ public final class ReaderActivity extends Activity {
     }
 
     private record Selection(String source, String file, String name, String entry) {
+        static Selection fromJson(JSONObject json) throws JSONException {
+            return new Selection(json.getString("source"), json.getString("file"),
+                    json.getString("name"), json.isNull("entry") ? null : json.getString("entry"));
+        }
+
+        JSONObject toJson() throws JSONException {
+            return new JSONObject().put("source", source).put("file", file)
+                    .put("name", name).put("entry", entry == null ? JSONObject.NULL : entry);
+        }
+
         String key() {
             return source.length() + ":" + source + (entry == null ? "" : entry);
         }
@@ -91,6 +110,10 @@ public final class ReaderActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(header);
+        back = button("‹", this::returnToLibrary);
+        back.setTextSize(26);
+        back.setContentDescription("Назад к списку книг");
+        header.addView(back, new LinearLayout.LayoutParams(dp(42), dp(48)));
         title = new TextView(this);
         title.setTextSize(20);
         title.setTextColor(Color.rgb(38, 36, 32));
@@ -98,6 +121,8 @@ public final class ReaderActivity extends Activity {
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        diagnostics = button("Журнал", this::showDiagnostics);
+        header.addView(diagnostics, new LinearLayout.LayoutParams(dp(68), dp(48)));
         open = button("+", this::pickBook);
         open.setTextSize(24);
         open.setContentDescription("Открыть файл");
@@ -109,7 +134,10 @@ public final class ReaderActivity extends Activity {
         bookmarks = bookButton("Закладки", this::showBookmarks);
         addBookmark = bookButton("Поставить закладку", () -> capture(true, null));
 
-        FrameLayout page = new FrameLayout(this);
+        library = new LinearLayout(this);
+        library.setBaselineAligned(false);
+        root.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
+        FrameLayout page = readerPage = new FrameLayout(this);
         root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
         reader = new ReaderView(this);
         reader.setVerticalScrollBarEnabled(false);
@@ -124,6 +152,7 @@ public final class ReaderActivity extends Activity {
                     ready = true;
                     setControls();
                     bookThumb.update();
+                    scheduleSave();
                 }
             }
         });
@@ -146,13 +175,116 @@ public final class ReaderActivity extends Activity {
         setContentView(root);
         setControls();
 
-        try {
-            JSONObject saved = new JSONObject(store.getString("last", "{}"));
-            if (saved.has("file")) load(new Selection(saved.getString("source"), saved.getString("file"),
-                    saved.getString("name"), saved.isNull("entry") ? null : saved.getString("entry")), false);
-        } catch (JSONException exception) {
-            error("Не удалось восстановить книгу");
+        renderLibrary();
+        if (store.getBoolean("reading", true)) {
+            try {
+                JSONObject saved = new JSONObject(store.getString("last", "{}"));
+                if (saved.has("file")) load(Selection.fromJson(saved), false);
+            } catch (JSONException exception) {
+                log().record("Ошибка восстановления книги", exception);
+            }
         }
+    }
+
+    private ReaderApplication log() {
+        return (ReaderApplication) getApplication();
+    }
+
+    private void showDiagnostics() {
+        String text = log().readDiagnostics();
+        ScrollView scroll = new ScrollView(this);
+        TextView details = new TextView(this);
+        details.setPadding(dp(20), dp(12), dp(20), dp(12));
+        details.setTextIsSelectable(true);
+        details.setText(text);
+        scroll.addView(details);
+        new AlertDialog.Builder(this).setTitle("Журнал ошибок").setView(scroll)
+                .setPositiveButton("Копировать", (dialog, button) -> {
+                    ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Журнал Читалки", text));
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private List<Selection> libraryBooks() {
+        List<Selection> books = new ArrayList<>();
+        try {
+            JSONArray saved = new JSONArray(store.getString("library", "[]"));
+            for (int i = 0; i < saved.length(); i++) books.add(Selection.fromJson(saved.getJSONObject(i)));
+            if (books.isEmpty()) {
+                JSONObject last = new JSONObject(store.getString("last", "{}"));
+                if (last.has("file")) books.add(Selection.fromJson(last));
+            }
+        } catch (JSONException exception) {
+            log().record("Ошибка чтения библиотеки", exception);
+        }
+        return books;
+    }
+
+    private void renderLibrary() {
+        library.removeAllViews();
+        List<Selection> books = libraryBooks();
+        List<LibraryMark> allMarks = new ArrayList<>();
+        List<String> bookLabels = new ArrayList<>();
+        for (Selection selection : books) {
+            bookLabels.add(selection.label());
+            JSONArray saved = marks(selection);
+            for (int i = saved.length() - 1; i >= 0; i--) {
+                JSONObject mark = saved.optJSONObject(i);
+                if (mark != null) allMarks.add(new LibraryMark(selection, mark));
+            }
+        }
+        allMarks.sort(Comparator.comparingLong((LibraryMark mark) -> mark.position().optLong("time")).reversed());
+        List<String> markLabels = new ArrayList<>();
+        for (LibraryMark mark : allMarks) {
+            markLabels.add(mark.selection().label() + "\n" + mark.position().optString("excerpt", "Закладка"));
+        }
+        addLibraryColumn("Книги", "Нет книг", bookLabels, index -> openFromLibrary(books.get(index), null));
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.rgb(224, 218, 206));
+        library.addView(divider, new LinearLayout.LayoutParams(dp(1), -1));
+        addLibraryColumn("Закладки", "Нет закладок", markLabels, index -> {
+            LibraryMark mark = allMarks.get(index);
+            openFromLibrary(mark.selection(), mark.position());
+        });
+    }
+
+    private void addLibraryColumn(String heading, String empty, List<String> labels, Consumer<Integer> select) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        library.addView(column, new LinearLayout.LayoutParams(0, -1, 1));
+        TextView label = new TextView(this);
+        label.setText(heading);
+        label.setTextSize(17);
+        label.setPadding(dp(14), dp(12), dp(8), dp(10));
+        column.addView(label);
+        FrameLayout list = scrollingRows(labels.isEmpty() ? new String[]{empty} : labels.toArray(new String[0]),
+                labels.isEmpty() ? null : select, 14);
+        column.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private void openFromLibrary(Selection selection, JSONObject mark) {
+        if (!open.isEnabled()) return;
+        requestedMark = mark;
+        load(selection, false);
+    }
+
+    private void returnToLibrary() {
+        if (current == null) return;
+        store.edit().putBoolean("reading", false).apply();
+        handler.removeCallbacks(saveLater);
+        capture(false, () -> {
+            current = null;
+            book = null;
+            ready = false;
+            reader.stopLoading();
+            setControls();
+            renderLibrary();
+        });
+    }
+
+    @Override public void onBackPressed() {
+        if (current != null) returnToLibrary();
+        else super.onBackPressed();
     }
 
     private int dp(int value) {
@@ -178,10 +310,14 @@ public final class ReaderActivity extends Activity {
     }
 
     private void setControls() {
-        int visibility = current == null ? View.GONE : View.VISIBLE;
+        boolean reading = current != null;
+        int visibility = reading ? View.VISIBLE : View.GONE;
+        title.setText(reading ? current.label() : "Библиотека");
         bookTools.setVisibility(visibility);
-        reader.setVisibility(visibility);
-        bookThumb.setVisibility(visibility);
+        readerPage.setVisibility(visibility);
+        back.setVisibility(visibility);
+        library.setVisibility(reading ? View.GONE : View.VISIBLE);
+        diagnostics.setVisibility(reading ? View.GONE : View.VISIBLE);
         contents.setEnabled(ready);
         bookmarks.setEnabled(ready);
         addBookmark.setEnabled(ready);
@@ -283,6 +419,8 @@ public final class ReaderActivity extends Activity {
 
     private void failed(Exception exception) {
         if (isDestroyed() || isFinishing()) return;
+        requestedMark = null;
+        log().record("Ошибка открытия книги", exception);
         open.setEnabled(true);
         error(exception.getLocalizedMessage());
     }
@@ -293,14 +431,13 @@ public final class ReaderActivity extends Activity {
     }
 
     private void showBook(Selection selection, Book parsed) {
-        Selection previous = current;
         current = selection;
         book = parsed;
         ready = false;
         handler.removeCallbacks(saveLater);
-        title.setText(selection.label());
         setControls();
-        JSONObject saved = position(selection);
+        JSONObject saved = requestedMark == null ? position(selection) : requestedMark;
+        requestedMark = null;
         int size = store.getInt("size", 20);
         StringBuilder html = new StringBuilder("""
                 <!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -325,11 +462,17 @@ public final class ReaderActivity extends Activity {
         html.append("</main><script>").append(script).append("</script></body></html>");
         reader.loadDataWithBaseURL(null, html.toString(), "text/html", "UTF-8", null);
         try {
-            JSONObject last = new JSONObject().put("source", selection.source()).put("file", selection.file())
-                    .put("name", selection.name()).put("entry", selection.entry() == null ? JSONObject.NULL : selection.entry());
-            boolean savedLast = store.edit().putString("last", last.toString()).commit();
-            if (savedLast && previous != null && !previous.file().equals(selection.file())) {
-                new File(getFilesDir(), previous.file()).delete();
+            List<Selection> existing = libraryBooks();
+            JSONArray ordered = new JSONArray().put(selection.toJson());
+            Selection replaced = null;
+            for (Selection candidate : existing) {
+                if (candidate.key().equals(selection.key())) replaced = candidate;
+                else ordered.put(candidate.toJson());
+            }
+            boolean savedLibrary = store.edit().putString("last", selection.toJson().toString())
+                    .putString("library", ordered.toString()).putBoolean("reading", true).commit();
+            if (savedLibrary && replaced != null && !replaced.file().equals(selection.file())) {
+                new File(getFilesDir(), replaced.file()).delete();
             }
         } catch (JSONException exception) {
             throw new IllegalStateException(exception);
@@ -354,8 +497,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void scheduleSave() {
-        handler.removeCallbacks(saveLater);
-        handler.postDelayed(saveLater, 250);
+        if (!handler.hasCallbacks(saveLater)) handler.postDelayed(saveLater, 120);
     }
 
     private void saveReadingPosition() {
@@ -374,11 +516,13 @@ public final class ReaderActivity extends Activity {
             try {
                 JSONObject position = new JSONObject(result);
                 SharedPreferences.Editor edit = store.edit()
-                        .putInt("size", position.getInt("size"))
-                        .putString("position:" + selection.key(), position.toString());
+                        .putInt("size", position.getInt("size"));
+                JSONObject savedPosition = new JSONObject().put("block", position.getInt("block"))
+                        .put("offset", position.getInt("offset"));
+                edit.putString("position:" + selection.key(), savedPosition.toString());
                 if (bookmark) {
                     JSONArray saved = marks(selection);
-                    saved.put(position);
+                    saved.put(position.put("time", System.currentTimeMillis()));
                     edit.putString("marks:" + selection.key(), saved.toString());
                     Toast.makeText(this, "Закладка добавлена", Toast.LENGTH_SHORT).show();
                 }
@@ -421,6 +565,16 @@ public final class ReaderActivity extends Activity {
     }
 
     private AlertDialog listDialog(String heading, String[] labels, Consumer<Integer> select) {
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(heading)
+                .setNegativeButton("Отмена", (window, which) -> window.cancel()).create();
+        dialog.setView(scrollingRows(labels, index -> {
+            dialog.dismiss();
+            select.accept(index);
+        }, 24));
+        return dialog;
+    }
+
+    private FrameLayout scrollingRows(String[] labels, Consumer<Integer> select, int padding) {
         FrameLayout panel = new FrameLayout(this);
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
@@ -435,8 +589,6 @@ public final class ReaderActivity extends Activity {
         panel.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom)
                 -> thumb.update());
 
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(heading).setView(panel)
-                .setNegativeButton("Отмена", (window, which) -> window.cancel()).create();
         android.util.TypedValue selectable = new android.util.TypedValue();
         getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectable, true);
         for (int i = 0; i < labels.length; i++) {
@@ -445,18 +597,17 @@ public final class ReaderActivity extends Activity {
             row.setText(labels[i]);
             row.setTextSize(16);
             row.setTextColor(Color.rgb(38, 36, 32));
-            row.setPadding(dp(24), dp(12), dp(32), dp(12));
+            row.setPadding(dp(padding), dp(12), dp(30), dp(12));
             row.setMinHeight(dp(48));
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackgroundResource(selectable.resourceId);
-            row.setFocusable(true);
-            row.setOnClickListener(view -> {
-                dialog.dismiss();
-                select.accept(index);
-            });
+            if (select != null) {
+                row.setBackgroundResource(selectable.resourceId);
+                row.setFocusable(true);
+                row.setOnClickListener(view -> select.accept(index));
+            }
             rows.addView(row, new LinearLayout.LayoutParams(-1, -2));
         }
-        return dialog;
+        return panel;
     }
 
     @Override protected void onPause() {
