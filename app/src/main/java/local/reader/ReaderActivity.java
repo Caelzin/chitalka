@@ -186,7 +186,7 @@ public final class ReaderActivity extends Activity {
         root.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout tabs = new LinearLayout(this);
         tabs.setBaselineAligned(false);
-        library.addView(tabs, new LinearLayout.LayoutParams(-1, dp(48)));
+        library.addView(tabs, new LinearLayout.LayoutParams(-1, dp(44)));
         booksTab = libraryTab(tabs, "Книги", 0);
         marksTab = libraryTab(tabs, "Закладки", 1);
         libraryPages = new LibraryPager(this, this::selectLibraryTab);
@@ -466,28 +466,40 @@ public final class ReaderActivity extends Activity {
 
     private Button libraryTab(LinearLayout tabs, String title, int index) {
         Button tab = button(title, () -> selectLibraryTab(index));
-        tab.setTextSize(17);
+        tab.setTextSize(15);
+        tab.setBackground(null);
         tabs.addView(tab, new LinearLayout.LayoutParams(0, -1, 1));
         return tab;
     }
 
     private void selectLibraryTab(int index) {
         if (index < 0 || index >= libraryPages.getChildCount()) return;
+        boolean changed = libraryTab != index;
         libraryTab = index;
         libraryPages.setDisplayedChild(index);
-        styleLibraryTab(booksTab, index == 0);
-        styleLibraryTab(marksTab, index == 1);
+        styleLibraryTab(booksTab, index == 0, changed);
+        styleLibraryTab(marksTab, index == 1, changed);
+        updateImportButton();
     }
 
-    private void styleLibraryTab(Button tab, boolean active) {
+    private void styleLibraryTab(Button tab, boolean active, boolean animate) {
         tab.setSelected(active);
         tab.setTypeface(android.graphics.Typeface.DEFAULT, active
                 ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
-        int background = active ? Color.rgb(242, 235, 222) : PAPER;
-        tab.setBackground(new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(Color.rgb(224, 214, 194)),
-                new android.graphics.drawable.ColorDrawable(background), null));
-        tab.setTextColor(active ? Color.rgb(57, 48, 36) : Color.rgb(92, 83, 70));
+        tab.setTextColor(active ? Color.rgb(45, 37, 27) : Color.rgb(110, 101, 87));
+        float scale = active ? 1.14f : 1f;
+        tab.animate().cancel();
+        if (animate) {
+            tab.animate().scaleX(scale).scaleY(scale).setDuration(180)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+        } else {
+            tab.setScaleX(scale);
+            tab.setScaleY(scale);
+        }
+    }
+
+    private void updateImportButton() {
+        open.setVisibility(current == null && libraryTab == 0 ? View.VISIBLE : View.GONE);
     }
 
     private void addLibraryPage(String empty, List<ListRow> rows, Consumer<Integer> select, Consumer<Integer> longPress) {
@@ -584,7 +596,8 @@ public final class ReaderActivity extends Activity {
             backRegistered = false;
         }
         int visibility = reading ? View.VISIBLE : View.GONE;
-        title.setText(reading ? current.label() : "Библиотека");
+        title.setText(reading ? currentBookTitle() : "Библиотека");
+        updateImportButton();
         readerPage.setVisibility(visibility);
         back.setVisibility(visibility);
         library.setVisibility(reading ? View.GONE : View.VISIBLE);
@@ -594,6 +607,11 @@ public final class ReaderActivity extends Activity {
         addBookmark.setEnabled(ready);
         bookInfo.setEnabled(ready);
         updateReadingChrome();
+    }
+
+    private String currentBookTitle() {
+        String title = book.details.title;
+        return title.isBlank() ? current.label() : title;
     }
 
     private void updateReadingChrome() {
@@ -955,7 +973,7 @@ public final class ReaderActivity extends Activity {
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             rows.addView(image, new LinearLayout.LayoutParams(-1, -2));
         }
-        addInfoRow(rows, "Название", details.title.isBlank() ? current.label() : details.title);
+        addInfoRow(rows, "Название", currentBookTitle());
         details.fields.forEach((label, values) -> addInfoRow(rows, label, String.join(", ", values)));
         if (!details.title.isBlank() && !current.label().equals(details.title)) {
             addInfoRow(rows, "Файл", current.label());
