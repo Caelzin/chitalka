@@ -27,19 +27,30 @@ public final class ReaderActivity extends Activity {
     private static final int PAPER = Color.rgb(255, 253, 248);
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable saveLater = () -> capture(false, null);
+    private final Runnable saveLater = this::saveReadingPosition;
     private SharedPreferences store;
-    private WebView reader;
+    private ReaderView reader;
+    private ScrollThumb bookThumb;
     private TextView title;
-    private TextView empty;
     private Button open;
     private Button contents;
     private Button bookmarks;
     private Button addBookmark;
+    private LinearLayout bookTools;
     private Selection current;
     private Book book;
     private String script;
     private boolean ready;
+
+    private static final class ReaderView extends WebView {
+        ReaderView(Context context) {
+            super(context);
+        }
+
+        int maximumScroll() {
+            return Math.max(0, computeVerticalScrollRange() - computeVerticalScrollExtent());
+        }
+    }
 
     private record Selection(String source, String file, String name, String entry) {
         String key() {
@@ -77,26 +88,31 @@ public final class ReaderActivity extends Activity {
             return insets;
         });
 
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(header);
         title = new TextView(this);
-        title.setText("Читалка");
         title.setTextSize(20);
         title.setTextColor(Color.rgb(38, 36, 32));
-        title.setPadding(dp(18), dp(12), dp(18), dp(2));
+        title.setPadding(dp(18), 0, dp(8), 0);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
-        root.addView(title);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        open = button("+", this::pickBook);
+        open.setTextSize(24);
+        open.setContentDescription("Открыть файл");
+        header.addView(open, new LinearLayout.LayoutParams(dp(54), dp(48)));
 
-        LinearLayout toolbar = new LinearLayout(this);
-        root.addView(toolbar);
-        open = button(toolbar, "Открыть", this::pickBook);
-        contents = button(toolbar, "Главы", this::showContents);
-        bookmarks = button(toolbar, "Закладки", this::showBookmarks);
-        addBookmark = button(toolbar, "+", () -> capture(true, null));
-        addBookmark.setContentDescription("Добавить закладку");
+        bookTools = new LinearLayout(this);
+        root.addView(bookTools);
+        contents = bookButton("Оглавление", this::showContents);
+        bookmarks = bookButton("Закладки", this::showBookmarks);
+        addBookmark = bookButton("Поставить закладку", () -> capture(true, null));
 
         FrameLayout page = new FrameLayout(this);
         root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
-        reader = new WebView(this);
+        reader = new ReaderView(this);
+        reader.setVerticalScrollBarEnabled(false);
         reader.setBackgroundColor(PAPER);
         reader.getSettings().setJavaScriptEnabled(true);
         reader.getSettings().setBlockNetworkLoads(true);
@@ -107,10 +123,14 @@ public final class ReaderActivity extends Activity {
                 if (current != null) {
                     ready = true;
                     setControls();
+                    bookThumb.update();
                 }
             }
         });
-        reader.setOnScrollChangeListener((view, x, y, oldX, oldY) -> scheduleSave());
+        reader.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+            bookThumb.update();
+            scheduleSave();
+        });
         reader.setOnTouchListener((view, event) -> {
             if (event.getActionMasked() == MotionEvent.ACTION_UP
                     || event.getActionMasked() == MotionEvent.ACTION_POINTER_UP
@@ -118,12 +138,11 @@ public final class ReaderActivity extends Activity {
             return false;
         });
         page.addView(reader, new FrameLayout.LayoutParams(-1, -1));
-        empty = new TextView(this);
-        empty.setGravity(Gravity.CENTER);
-        empty.setText("Откройте книгу");
-        empty.setTextSize(18);
-        empty.setTextColor(Color.DKGRAY);
-        page.addView(empty, new FrameLayout.LayoutParams(-1, -1));
+        bookThumb = new ScrollThumb(this, reader::getScrollY, reader::maximumScroll,
+                y -> reader.scrollTo(0, y));
+        page.addView(bookThumb, new FrameLayout.LayoutParams(dp(28), -1, Gravity.END));
+        reader.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom)
+                -> bookThumb.update());
         setContentView(root);
         setControls();
 
@@ -140,7 +159,13 @@ public final class ReaderActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private Button button(LinearLayout toolbar, String text, Runnable click) {
+    private Button bookButton(String text, Runnable click) {
+        Button button = button(text, click);
+        bookTools.addView(button, new LinearLayout.LayoutParams(0, dp(48), 1));
+        return button;
+    }
+
+    private Button button(String text, Runnable click) {
         Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
         button.setAllCaps(false);
         button.setText(text);
@@ -148,12 +173,15 @@ public final class ReaderActivity extends Activity {
         button.setMinWidth(0);
         button.setMinimumWidth(0);
         button.setPadding(dp(2), 0, dp(2), 0);
-        toolbar.addView(button, new LinearLayout.LayoutParams(0, dp(48), text.equals("+") ? 0.55f : 1f));
         button.setOnClickListener(view -> click.run());
         return button;
     }
 
     private void setControls() {
+        int visibility = current == null ? View.GONE : View.VISIBLE;
+        bookTools.setVisibility(visibility);
+        reader.setVisibility(visibility);
+        bookThumb.setVisibility(visibility);
         contents.setEnabled(ready);
         bookmarks.setEnabled(ready);
         addBookmark.setEnabled(ready);
@@ -218,11 +246,8 @@ public final class ReaderActivity extends Activity {
             load(new Selection(selection.source(), selection.file(), selection.name(), entries.get(0)), true);
             return;
         }
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Книги в ZIP")
-                .setItems(entries.toArray(new String[0]), (window, index) ->
-                        load(new Selection(selection.source(), selection.file(), selection.name(), entries.get(index)), true))
-                .setNegativeButton("Отмена", (window, which) -> cancelImport(selection))
-                .create();
+        AlertDialog dialog = listDialog("Книги в ZIP", entries.toArray(new String[0]), index ->
+                load(new Selection(selection.source(), selection.file(), selection.name(), entries.get(index)), true));
         dialog.setOnCancelListener(window -> cancelImport(selection));
         dialog.show();
     }
@@ -274,7 +299,6 @@ public final class ReaderActivity extends Activity {
         ready = false;
         handler.removeCallbacks(saveLater);
         title.setText(selection.label());
-        empty.setVisibility(View.GONE);
         setControls();
         JSONObject saved = position(selection);
         int size = store.getInt("size", 20);
@@ -285,7 +309,7 @@ public final class ReaderActivity extends Activity {
                 <style>
                 html { color-scheme: light; overflow-anchor: none; }
                 body { margin: 0; background: #fffdf8; color: #262420; font-family: sans-serif; line-height: 1.55; }
-                main { max-width: 39em; margin: auto; padding: 18px 22px 100vh; box-sizing: border-box; }
+                main { max-width: 39em; margin: auto; padding: 18px 28px 18px 22px; box-sizing: border-box; }
                 p, h2 { margin: 0 0 .76em; overflow-wrap: anywhere; }
                 h2 { font-size: 1.25em; font-weight: 650; }
                 </style></head>
@@ -332,6 +356,11 @@ public final class ReaderActivity extends Activity {
     private void scheduleSave() {
         handler.removeCallbacks(saveLater);
         handler.postDelayed(saveLater, 250);
+    }
+
+    private void saveReadingPosition() {
+        bookThumb.update();
+        capture(false, null);
     }
 
     private void capture(boolean bookmark, Runnable whenDone) {
@@ -383,10 +412,51 @@ public final class ReaderActivity extends Activity {
     }
 
     private void showList(String heading, String emptyMessage, String[] labels, Consumer<Integer> select) {
-        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(heading);
-        if (labels.length == 0) dialog.setMessage(emptyMessage).setPositiveButton("ОК", null);
-        else dialog.setItems(labels, (window, index) -> select.accept(index));
-        dialog.show();
+        if (labels.length == 0) {
+            new AlertDialog.Builder(this).setTitle(heading).setMessage(emptyMessage)
+                    .setPositiveButton("ОК", null).show();
+        } else {
+            listDialog(heading, labels, select).show();
+        }
+    }
+
+    private AlertDialog listDialog(String heading, String[] labels, Consumer<Integer> select) {
+        FrameLayout panel = new FrameLayout(this);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(rows, new ScrollView.LayoutParams(-1, -2));
+        panel.addView(scroll, new FrameLayout.LayoutParams(-1, -2));
+        ScrollThumb thumb = new ScrollThumb(this, scroll::getScrollY,
+                () -> Math.max(0, rows.getHeight() - scroll.getHeight()), y -> scroll.scrollTo(0, y));
+        panel.addView(thumb, new FrameLayout.LayoutParams(dp(28), -1, Gravity.END));
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> thumb.update());
+        panel.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom)
+                -> thumb.update());
+
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(heading).setView(panel)
+                .setNegativeButton("Отмена", (window, which) -> window.cancel()).create();
+        android.util.TypedValue selectable = new android.util.TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectable, true);
+        for (int i = 0; i < labels.length; i++) {
+            int index = i;
+            TextView row = new TextView(this);
+            row.setText(labels[i]);
+            row.setTextSize(16);
+            row.setTextColor(Color.rgb(38, 36, 32));
+            row.setPadding(dp(24), dp(12), dp(32), dp(12));
+            row.setMinHeight(dp(48));
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackgroundResource(selectable.resourceId);
+            row.setFocusable(true);
+            row.setOnClickListener(view -> {
+                dialog.dismiss();
+                select.accept(index);
+            });
+            rows.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        return dialog;
     }
 
     @Override protected void onPause() {
