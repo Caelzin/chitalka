@@ -43,7 +43,6 @@ public final class ReaderActivity extends Activity {
     private TextView title;
     private Button open;
     private Button back;
-    private Button diagnostics;
     private LinearLayout library;
     private LibraryPager libraryPages;
     private Button booksTab;
@@ -118,12 +117,13 @@ public final class ReaderActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         store = getSharedPreferences("reader", MODE_PRIVATE);
+        new File(getFilesDir(), "diagnostics.log").delete();
         if (state != null && state.containsKey("relink")) {
             try {
                 pendingRelink = new Relink(Selection.fromJson(new JSONObject(state.getString("relink"))),
                         state.containsKey("relinkMark") ? new JSONObject(state.getString("relinkMark")) : null);
-            } catch (JSONException exception) {
-                log().record("Ошибка восстановления выбора файла", exception);
+            } catch (JSONException ignored) {
+                // An invalid picker state can be discarded without changing the saved library.
             }
         }
         try (InputStream input = getAssets().open("reader.js")) {
@@ -167,8 +167,6 @@ public final class ReaderActivity extends Activity {
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        diagnostics = button("Журнал", this::showDiagnostics);
-        header.addView(diagnostics, new LinearLayout.LayoutParams(dp(68), dp(48)));
         open = button("+", this::pickBook);
         open.setTextSize(24);
         open.setContentDescription("Открыть файл");
@@ -253,30 +251,11 @@ public final class ReaderActivity extends Activity {
             try {
                 JSONObject saved = new JSONObject(store.getString("last", "{}"));
                 if (saved.has("file")) load(Selection.fromJson(saved), false);
-            } catch (JSONException exception) {
-                log().record("Ошибка восстановления книги", exception);
+            } catch (JSONException ignored) {
+                store.edit().putBoolean("reading", false).apply();
             }
         }
         loadMissingLibraryDetails();
-    }
-
-    private ReaderApplication log() {
-        return (ReaderApplication) getApplication();
-    }
-
-    private void showDiagnostics() {
-        String text = log().readDiagnostics();
-        ScrollView scroll = new ScrollView(this);
-        TextView details = new TextView(this);
-        details.setPadding(dp(20), dp(12), dp(20), dp(12));
-        details.setTextIsSelectable(true);
-        details.setText(text);
-        scroll.addView(details);
-        new AlertDialog.Builder(this).setTitle("Журнал ошибок").setView(scroll)
-                .setPositiveButton("Копировать", (dialog, button) -> {
-                    ClipboardManager clipboard = getSystemService(ClipboardManager.class);
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Журнал Читалки", text));
-                }).setNegativeButton("Закрыть", null).show();
     }
 
     private List<Selection> libraryBooks() {
@@ -288,8 +267,8 @@ public final class ReaderActivity extends Activity {
                 JSONObject last = new JSONObject(store.getString("last", "{}"));
                 if (last.has("file")) books.add(Selection.fromJson(last));
             }
-        } catch (JSONException exception) {
-            log().record("Ошибка чтения библиотеки", exception);
+        } catch (JSONException ignored) {
+            // Keep any entries already read.
         }
         return books;
     }
@@ -329,8 +308,8 @@ public final class ReaderActivity extends Activity {
                 try {
                     Book parsed = Book.read(localCopy(selection), selection.name(), selection.entry());
                     store.edit().putString(key, bookDetailsJson(parsed.details)).apply();
-                } catch (IOException | JSONException | RuntimeException exception) {
-                    log().record("Ошибка чтения сведений о книге", exception);
+                } catch (IOException | JSONException | RuntimeException ignored) {
+                    // The filename remains available if metadata cannot be read.
                 }
             }
             runOnUiThread(() -> {
@@ -405,7 +384,6 @@ public final class ReaderActivity extends Activity {
             if (staged.exists()) Files.delete(staged.toPath());
             renderLibrary();
         } catch (IOException | JSONException exception) {
-            log().record("Ошибка удаления книги", exception);
             renderLibrary();
             new AlertDialog.Builder(this).setTitle("Не удалось удалить копию")
                     .setMessage(exception.getLocalizedMessage()).setPositiveButton("ОК", null).show();
@@ -446,8 +424,8 @@ public final class ReaderActivity extends Activity {
                 File original = new File(getFilesDir(), name);
                 if (existing.contains(name) && !original.exists()) Files.move(staged.toPath(), original.toPath());
                 else Files.delete(staged.toPath());
-            } catch (IOException exception) {
-                log().record("Ошибка восстановления удаления книги", exception);
+            } catch (IOException ignored) {
+                // Leave the staged file so recovery can retry on the next launch.
             }
         }
     }
@@ -544,8 +522,8 @@ public final class ReaderActivity extends Activity {
             try {
                 state.putString("relink", pendingRelink.selection().toJson().toString());
                 if (pendingRelink.bookmark() != null) state.putString("relinkMark", pendingRelink.bookmark().toString());
-            } catch (JSONException exception) {
-                log().record("Ошибка сохранения выбора файла", exception);
+            } catch (JSONException ignored) {
+                // The user can choose the file again if the activity is recreated.
             }
         }
     }
@@ -601,7 +579,6 @@ public final class ReaderActivity extends Activity {
         readerPage.setVisibility(visibility);
         back.setVisibility(visibility);
         library.setVisibility(reading ? View.GONE : View.VISIBLE);
-        diagnostics.setVisibility(reading ? View.GONE : View.VISIBLE);
         contents.setEnabled(ready);
         bookmarks.setEnabled(ready);
         addBookmark.setEnabled(ready);
@@ -702,7 +679,7 @@ public final class ReaderActivity extends Activity {
                 file.delete();
                 runOnUiThread(() -> {
                     if (relink == null) failed(exception);
-                    else unavailable(relink.selection(), relink.bookmark(), exception);
+                    else unavailable(relink.selection(), relink.bookmark());
                 });
             }
         });
@@ -764,7 +741,7 @@ public final class ReaderActivity extends Activity {
                 if (imported) file.delete();
                 runOnUiThread(() -> {
                     if (imported && selection.libraryKey().isEmpty()) failed(exception);
-                    else unavailable(selection, bookmark, exception);
+                    else unavailable(selection, bookmark);
                 });
             }
         });
@@ -790,10 +767,9 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private void unavailable(Selection selection, JSONObject bookmark, Exception exception) {
+    private void unavailable(Selection selection, JSONObject bookmark) {
         if (isDestroyed() || isFinishing()) return;
         requestedMark = null;
-        log().record("Копия и исходный файл книги недоступны", exception);
         open.setEnabled(true);
         if (current == null) store.edit().putBoolean("reading", false).apply();
         new AlertDialog.Builder(this).setTitle("Книга недоступна")
@@ -805,7 +781,6 @@ public final class ReaderActivity extends Activity {
     private void failed(Exception exception) {
         if (isDestroyed() || isFinishing()) return;
         requestedMark = null;
-        log().record("Ошибка открытия книги", exception);
         open.setEnabled(true);
         error(exception.getLocalizedMessage());
     }

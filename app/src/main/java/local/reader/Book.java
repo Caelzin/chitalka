@@ -5,6 +5,7 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.*;
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.jsoup.Jsoup;
@@ -18,6 +19,9 @@ final class Book {
     private static final Set<String> BLOCKS = Set.of(
             "p", "div", "section", "article", "body", "title", "subtitle", "li", "tr",
             "blockquote", "pre", "v", "stanza", "empty-line", "h1", "h2", "h3", "h4", "h5", "h6");
+    private static final Set<String> HEADING_TAGS = Set.of("h1", "h2", "h3", "h4", "h5", "h6", "title", "subtitle");
+    private static final Set<String> IGNORED_TAGS = Set.of("script", "style", "head", "binary", "svg", "template", "noscript");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private static final Set<String> TEXT_HEADING_PREFIXES = Set.of(
             "глава", "часть", "книга", "пролог", "эпилог", "chapter", "part", "prologue", "epilogue");
 
@@ -29,7 +33,9 @@ final class Book {
     private int textRemaining = MAX_TEXT;
 
     static boolean supported(String name) {
-        return name.toLowerCase(Locale.ROOT).matches(".*\\.(epub|fb2|html?|txt)");
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".epub") || lower.endsWith(".fb2") || lower.endsWith(".txt")
+                || lower.endsWith(".html") || lower.endsWith(".htm");
     }
 
     static List<String> entries(File file) throws IOException {
@@ -120,11 +126,11 @@ final class Book {
     }
 
     private static boolean isTextHeading(String text) {
-        String lower = text.toLowerCase(Locale.ROOT);
         for (String prefix : TEXT_HEADING_PREFIXES) {
-            if (!lower.startsWith(prefix) || lower.length() - prefix.length() > 100) continue;
-            if (lower.length() == prefix.length()) return true;
-            int next = lower.codePointAt(prefix.length());
+            if (text.length() - prefix.length() > 100
+                    || !text.regionMatches(true, 0, prefix, 0, prefix.length())) continue;
+            if (text.length() == prefix.length()) return true;
+            int next = text.codePointAt(prefix.length());
             if (!Character.isLetterOrDigit(next) && next != '_') return true;
         }
         return false;
@@ -251,17 +257,17 @@ final class Book {
 
     private void walk(Element element, StringBuilder pending, String path) {
         String tag = element.normalName();
-        if (Set.of("script", "style", "head", "binary", "svg", "template", "noscript").contains(tag)) return;
+        if (IGNORED_TAGS.contains(tag)) return;
         boolean block = BLOCKS.contains(tag);
         if (block || element.hasAttr("id")) flush(pending);
         if (element.hasAttr("id")) anchors.putIfAbsent(path + "#" + element.id(), paragraphs.size());
-        if (tag.matches("h[1-6]|title|subtitle")) {
+        if (HEADING_TAGS.contains(tag)) {
             add(element.text(), true);
             return;
         }
         if (tag.equals("br")) flush(pending);
         for (Node node : element.childNodes()) {
-            if (node instanceof TextNode text) pending.append(text.getWholeText().replaceAll("\\s+", " "));
+            if (node instanceof TextNode text) pending.append(WHITESPACE.matcher(text.getWholeText()).replaceAll(" "));
             if (node instanceof Element child) walk(child, pending, path);
         }
         if (block) flush(pending);
