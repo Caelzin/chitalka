@@ -5,7 +5,6 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.*;
 import java.util.*;
-import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.jsoup.Jsoup;
@@ -19,8 +18,8 @@ final class Book {
     private static final Set<String> BLOCKS = Set.of(
             "p", "div", "section", "article", "body", "title", "subtitle", "li", "tr",
             "blockquote", "pre", "v", "stanza", "empty-line", "h1", "h2", "h3", "h4", "h5", "h6");
-    private static final Pattern TEXT_HEADING = Pattern.compile(
-            "(?iuU)^(глава|часть|книга|пролог|эпилог|chapter|part|prologue|epilogue)(\\b.{0,100})$");
+    private static final Set<String> TEXT_HEADING_PREFIXES = Set.of(
+            "глава", "часть", "книга", "пролог", "эпилог", "chapter", "part", "prologue", "epilogue");
 
     final List<String> paragraphs = new ArrayList<>();
     final List<Chapter> chapters = new ArrayList<>();
@@ -102,7 +101,10 @@ final class Book {
         byte[] bytes = readText(input);
         String lower = name.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".txt")) {
-            for (String line : decode(bytes).split("\\R")) add(line.strip(), TEXT_HEADING.matcher(line.strip()).matches());
+            for (String line : decode(bytes).split("\\R")) {
+                String text = line.strip();
+                add(text, isTextHeading(text));
+            }
         } else if (lower.endsWith(".fb2")) {
             Document document = parse(bytes, Parser.xmlParser());
             for (Element body : document.select("FictionBook > body")) walk(body, new StringBuilder(), "");
@@ -111,6 +113,17 @@ final class Book {
         } else {
             throw new IOException("Формат книги не поддерживается");
         }
+    }
+
+    private static boolean isTextHeading(String text) {
+        String lower = text.toLowerCase(Locale.ROOT);
+        for (String prefix : TEXT_HEADING_PREFIXES) {
+            if (!lower.startsWith(prefix) || lower.length() - prefix.length() > 100) continue;
+            if (lower.length() == prefix.length()) return true;
+            int next = lower.codePointAt(prefix.length());
+            if (!Character.isLetterOrDigit(next) && next != '_') return true;
+        }
+        return false;
     }
 
     private static Document parse(byte[] bytes, Parser parser) throws IOException {
