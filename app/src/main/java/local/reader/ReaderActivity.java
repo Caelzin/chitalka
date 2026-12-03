@@ -57,6 +57,7 @@ public final class ReaderActivity extends Activity {
     private Button bookmarks;
     private ImageButton addBookmark;
     private ImageButton bookInfo;
+    private LinearLayout screen;
     private LinearLayout header;
     private LinearLayout bookTools;
     private boolean readingChromeHidden;
@@ -131,14 +132,18 @@ public final class ReaderActivity extends Activity {
             throw new IllegalStateException(exception);
         }
 
-        LinearLayout root = new LinearLayout(this);
+        LinearLayout root = screen = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(PAPER);
         getWindow().setDecorFitsSystemWindows(false);
+        WindowManager.LayoutParams window = getWindow().getAttributes();
+        window.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        getWindow().setAttributes(window);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             android.graphics.Insets bars = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            int top = current != null && readingChromeHidden ? 0 : bars.top;
+            view.setPadding(bars.left, top, bars.right, bars.bottom);
             WindowInsetsController controller = view.getWindowInsetsController();
             if (controller != null) {
                 int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -596,6 +601,8 @@ public final class ReaderActivity extends Activity {
         boolean hidden = reading && readingChromeHidden;
         header.setVisibility(hidden ? View.GONE : View.VISIBLE);
         bookTools.setVisibility(reading && !hidden ? View.VISIBLE : View.GONE);
+        screen.requestApplyInsets();
+        if (reading && ready) reader.evaluateJavascript("setEdgeReading(" + hidden + ")", null);
         WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
         if (controller == null) return;
         if (hidden) {
@@ -809,6 +816,7 @@ public final class ReaderActivity extends Activity {
                 html { color-scheme: light; overflow-anchor: none; }
                 body { margin: 0; background: #fffdf8; color: #262420; font-family: sans-serif; line-height: 1.55; }
                 main { max-width: 39em; margin: auto; padding: 18px 28px 18px 22px; box-sizing: border-box; }
+                .edge-reading main { padding-top: 0; }
                 p, h2 { margin: 0 0 .76em; overflow-wrap: anywhere; }
                 h2 { font-size: 1.25em; font-weight: 650; }
                 .bookmark-mark { position: absolute; left: 0; width: 2px; background: #c04a47; pointer-events: none; }
@@ -893,11 +901,20 @@ public final class ReaderActivity extends Activity {
                 if (!bookmarkPreview) edit.putString("position:" + selection.key(), savedPosition.toString());
                 if (bookmark) {
                     JSONArray saved = marks(selection);
-                    saved.put(position.put("time", System.currentTimeMillis()));
+                    boolean removed = false;
+                    int block = position.getInt("block");
+                    for (int i = saved.length() - 1; i >= 0; i--) {
+                        JSONObject mark = saved.optJSONObject(i);
+                        if (mark != null && mark.optInt("block", -1) == block) {
+                            saved.remove(i);
+                            removed = true;
+                        }
+                    }
+                    if (!removed) saved.put(position.put("time", System.currentTimeMillis()));
                     edit.putString("marks:" + selection.key(), saved.toString());
-                    reader.evaluateJavascript("addBookmarkMarker(" + position.getInt("block") + ","
-                            + position.getInt("offset") + ")", null);
-                    Toast.makeText(this, "Закладка добавлена", Toast.LENGTH_SHORT).show();
+                    reader.evaluateJavascript("setBookmarkMarkers(" + markerPositions(saved) + ")", null);
+                    Toast.makeText(this, removed ? "Закладка удалена" : "Закладка добавлена",
+                            Toast.LENGTH_SHORT).show();
                 }
                 edit.apply();
             } catch (JSONException ignored) {
@@ -908,8 +925,11 @@ public final class ReaderActivity extends Activity {
     }
 
     private JSONArray markerPositions(Selection selection) {
+        return markerPositions(marks(selection));
+    }
+
+    private JSONArray markerPositions(JSONArray saved) {
         JSONArray points = new JSONArray();
-        JSONArray saved = marks(selection);
         for (int i = 0; i < saved.length(); i++) {
             JSONObject mark = saved.optJSONObject(i);
             if (mark != null) points.put(new JSONArray().put(mark.optInt("block")).put(mark.optInt("offset")));

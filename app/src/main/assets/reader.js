@@ -68,8 +68,16 @@ function setBookmarkMarkers(points) {
     renderBookmarkMarkers();
 }
 
-function addBookmarkMarker(block, offset) {
-    bookmarkPoints.push([block, offset]);
+function setEdgeReading(enabled) {
+    if (document.body.classList.contains('edge-reading') === enabled) return;
+    const main = document.querySelector('main');
+    const scrollY = window.scrollY;
+    const previousPadding = parseFloat(getComputedStyle(main).paddingTop);
+    document.body.classList.toggle('edge-reading', enabled);
+    if (scrollY > 0) {
+        const newPadding = parseFloat(getComputedStyle(main).paddingTop);
+        window.scrollTo(0, Math.max(0, scrollY + newPadding - previousPadding));
+    }
     renderBookmarkMarkers();
 }
 
