@@ -57,7 +57,9 @@ public final class ReaderActivity extends Activity {
     private Button bookmarks;
     private ImageButton addBookmark;
     private ImageButton bookInfo;
+    private LinearLayout header;
     private LinearLayout bookTools;
+    private boolean readingChromeHidden;
     private Selection current;
     private Book book;
     private String script;
@@ -146,7 +148,7 @@ public final class ReaderActivity extends Activity {
             return insets;
         });
 
-        LinearLayout header = new LinearLayout(this);
+        header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         root.addView(header);
         back = button("‹", this::returnToLibrary);
@@ -208,7 +210,23 @@ public final class ReaderActivity extends Activity {
             bookThumb.update();
             scheduleSave();
         });
+        GestureDetector readingTaps = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent event) {
+                return true;
+            }
+
+            @Override public boolean onSingleTapConfirmed(MotionEvent event) {
+                float y = event.getY();
+                float middleHeight = reader.getHeight() / 4f;
+                if (!ready || y < middleHeight || y > reader.getHeight() - middleHeight
+                        || event.getX() < dp(28) || event.getX() > reader.getWidth() - dp(28)) return false;
+                readingChromeHidden = !readingChromeHidden;
+                updateReadingChrome();
+                return true;
+            }
+        });
         reader.setOnTouchListener((view, event) -> {
+            readingTaps.onTouchEvent(event);
             if (event.getActionMasked() == MotionEvent.ACTION_UP
                     || event.getActionMasked() == MotionEvent.ACTION_POINTER_UP
                     || event.getActionMasked() == MotionEvent.ACTION_CANCEL) scheduleSave();
@@ -487,6 +505,7 @@ public final class ReaderActivity extends Activity {
         capture(false, () -> {
             closingBook = false;
             current = null;
+            readingChromeHidden = false;
             book = null;
             ready = false;
             bookmarkPreview = false;
@@ -561,7 +580,6 @@ public final class ReaderActivity extends Activity {
         }
         int visibility = reading ? View.VISIBLE : View.GONE;
         title.setText(reading ? current.label() : "Библиотека");
-        bookTools.setVisibility(visibility);
         readerPage.setVisibility(visibility);
         back.setVisibility(visibility);
         library.setVisibility(reading ? View.GONE : View.VISIBLE);
@@ -570,6 +588,27 @@ public final class ReaderActivity extends Activity {
         bookmarks.setEnabled(ready);
         addBookmark.setEnabled(ready);
         bookInfo.setEnabled(ready);
+        updateReadingChrome();
+    }
+
+    private void updateReadingChrome() {
+        boolean reading = current != null;
+        boolean hidden = reading && readingChromeHidden;
+        header.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        bookTools.setVisibility(reading && !hidden ? View.VISIBLE : View.GONE);
+        WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
+        if (controller == null) return;
+        if (hidden) {
+            controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            controller.hide(WindowInsets.Type.statusBars());
+        } else {
+            controller.show(WindowInsets.Type.statusBars());
+        }
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && header != null) updateReadingChrome();
     }
 
     private void pickBook() {
