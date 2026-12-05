@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ReaderPalette">
+        <item name="android:popupMenuStyle">@style/ReaderPopupMenu</item>
+    </style>
+    <style name="ReaderPalette.Cream">
+        <item name="android:colorBackground">#fffdf8</item>
+    </style>
+    <style name="ReaderPalette.White">
+        <item name="android:colorBackground">#ffffff</item>
+    </style>
+    <style name="ReaderPalette.Sepia">
+        <item name="android:colorBackground">#f3e5cd</item>
+    </style>
+    <style name="ReaderPalette.Green">
+        <item name="android:colorBackground">#e7eee4</item>
+    </style>
+    <style name="ReaderPopupMenu" parent="android:style/Widget.Material.Light.PopupMenu">
+        <item name="android:popupBackground">@drawable/menu_background</item>
+    </style>
+</resources>

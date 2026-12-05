@@ -7,6 +7,8 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
@@ -29,11 +31,19 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import org.json.*;
 
 public final class ReaderActivity extends Activity {
     private static final int OPEN_BOOK = 1;
-    private static final int PAPER = Color.rgb(255, 253, 248);
+    private static final int DEFAULT_TEXT_SIZE = 20;
+    private static final ReadingStyle DEFAULT_READING_STYLE = new ReadingStyle(1, 0, 1);
+    private static final int[] READING_MARGINS = {12, 22, 36};
+    private static final int[] READING_PALETTES = {
+            R.style.ReaderPalette_Cream, R.style.ReaderPalette_White,
+            R.style.ReaderPalette_Sepia, R.style.ReaderPalette_Green
+    };
+    private static final String[] READING_LINE_HEIGHTS = {"1.35", "1.55", "1.8"};
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable saveLater = this::saveReadingPosition;
@@ -51,12 +61,14 @@ public final class ReaderActivity extends Activity {
     private final OnBackInvokedCallback closeBook = this::returnToLibrary;
     private boolean backRegistered;
     private boolean closingBook;
+    private FrameLayout screen;
     private FrameLayout readerPage;
     private Button contents;
-    private Button bookmarks;
+    private ImageButton bookMenu;
+    private ImageButton libraryMenu;
     private ImageButton addBookmark;
     private ImageButton bookInfo;
-    private LinearLayout screen;
+    private LinearLayout chrome;
     private LinearLayout header;
     private LinearLayout bookTools;
     private boolean readingChromeHidden;
@@ -75,6 +87,8 @@ public final class ReaderActivity extends Activity {
 
     private record LibraryMark(Selection selection, JSONObject position, int index) {}
     private record ListRow(String title, String subtitle) {}
+
+    private record ReadingStyle(int margin, int background, int spacing) {}
 
     private static final class ReaderView extends WebView {
         ReaderView(Context context) {
@@ -132,18 +146,26 @@ public final class ReaderActivity extends Activity {
             throw new IllegalStateException(exception);
         }
 
-        LinearLayout root = screen = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(PAPER);
+        FrameLayout root = screen = new FrameLayout(this);
         getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setNavigationBarContrastEnforced(false);
         WindowManager.LayoutParams window = getWindow().getAttributes();
         window.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         getWindow().setAttributes(window);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             android.graphics.Insets bars = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            int top = current != null && readingChromeHidden ? 0 : bars.top;
-            view.setPadding(bars.left, top, bars.right, bars.bottom);
+            int top = insets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout()).top;
+            view.setPadding(bars.left, 0, bars.right, bars.bottom);
+            chrome.setPadding(0, top, 0, 0);
+            int cameraInset = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout()).top;
+            FrameLayout.LayoutParams pageLayout = (FrameLayout.LayoutParams) readerPage.getLayoutParams();
+            if (pageLayout.topMargin != cameraInset) {
+                pageLayout.topMargin = cameraInset;
+                readerPage.setLayoutParams(pageLayout);
+                updateReadingInset();
+            }
             WindowInsetsController controller = view.getWindowInsetsController();
             if (controller != null) {
                 int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -153,9 +175,18 @@ public final class ReaderActivity extends Activity {
             return insets;
         });
 
+        LinearLayout foreground = new LinearLayout(this);
+        foreground.setOrientation(LinearLayout.VERTICAL);
+        root.addView(foreground, new FrameLayout.LayoutParams(-1, -1));
+        chrome = new LinearLayout(this);
+        chrome.setOrientation(LinearLayout.VERTICAL);
+        foreground.addView(chrome, new LinearLayout.LayoutParams(-1, -2));
+        chrome.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom)
+                -> updateReadingInset());
+
         header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        root.addView(header);
+        chrome.addView(header);
         back = button("‹", this::returnToLibrary);
         back.setTextSize(26);
         back.setContentDescription("Назад к списку книг");
@@ -171,17 +202,19 @@ public final class ReaderActivity extends Activity {
         open.setTextSize(24);
         open.setContentDescription("Открыть файл");
         header.addView(open, new LinearLayout.LayoutParams(dp(54), dp(48)));
+        libraryMenu = iconButton(ReaderIcon.Kind.MORE, "Меню библиотеки", () -> showMenu(libraryMenu));
+        header.addView(libraryMenu, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         bookTools = new LinearLayout(this);
-        root.addView(bookTools);
+        chrome.addView(bookTools);
         contents = bookButton("Оглавление", this::showContents);
-        bookmarks = bookButton("Закладки", this::showBookmarks);
         addBookmark = bookIcon(ReaderIcon.Kind.BOOKMARK, "Поставить закладку", () -> capture(true, null));
         bookInfo = bookIcon(ReaderIcon.Kind.INFO, "Информация о книге", this::showBookInfo);
+        bookMenu = bookIcon(ReaderIcon.Kind.MORE, "Меню книги", () -> showMenu(bookMenu));
 
         library = new LinearLayout(this);
         library.setOrientation(LinearLayout.VERTICAL);
-        root.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
+        foreground.addView(library, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout tabs = new LinearLayout(this);
         tabs.setBaselineAligned(false);
         library.addView(tabs, new LinearLayout.LayoutParams(-1, dp(44)));
@@ -191,10 +224,10 @@ public final class ReaderActivity extends Activity {
         library.addView(libraryPages, new LinearLayout.LayoutParams(-1, 0, 1));
         libraryTab = state == null ? 0 : state.getInt("libraryTab");
         FrameLayout page = readerPage = new FrameLayout(this);
-        root.addView(page, new LinearLayout.LayoutParams(-1, 0, 1));
+        root.addView(page, 0, new FrameLayout.LayoutParams(-1, -1));
         reader = new ReaderView(this);
         reader.setVerticalScrollBarEnabled(false);
-        reader.setBackgroundColor(PAPER);
+        applyPalette(readingStyle());
         reader.getSettings().setJavaScriptEnabled(true);
         reader.getSettings().setBlockNetworkLoads(true);
         reader.getSettings().setAllowFileAccess(false);
@@ -354,8 +387,8 @@ public final class ReaderActivity extends Activity {
     }
 
     private void showDeleteBook(Selection selection) {
-        new AlertDialog.Builder(this).setItems(new String[]{"Удалить из списка"}, (dialog, index) ->
-                deleteLibraryBook(selection)).show();
+        showDialog(new AlertDialog.Builder(this).setItems(new String[]{"Удалить из списка"}, (dialog, index) ->
+                deleteLibraryBook(selection)).create());
     }
 
     private void deleteLibraryBook(Selection selection) {
@@ -385,8 +418,8 @@ public final class ReaderActivity extends Activity {
             renderLibrary();
         } catch (IOException | JSONException exception) {
             renderLibrary();
-            new AlertDialog.Builder(this).setTitle("Не удалось удалить копию")
-                    .setMessage(exception.getLocalizedMessage()).setPositiveButton("ОК", null).show();
+            showDialog(new AlertDialog.Builder(this).setTitle("Не удалось удалить копию")
+                    .setMessage(exception.getLocalizedMessage()).setPositiveButton("ОК", null).create());
         }
     }
 
@@ -431,7 +464,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void showDeleteBookmark(Selection selection, int index, Runnable update) {
-        new AlertDialog.Builder(this).setItems(new String[]{"Удалить закладку"}, (dialog, which) -> {
+        showDialog(new AlertDialog.Builder(this).setItems(new String[]{"Удалить закладку"}, (dialog, which) -> {
             JSONArray saved = marks(selection);
             if (saved.remove(index) == null) return;
             store.edit().putString("marks:" + selection.key(), saved.toString()).apply();
@@ -439,7 +472,7 @@ public final class ReaderActivity extends Activity {
                 reader.evaluateJavascript("setBookmarkMarkers(" + markerPositions(selection) + ")", null);
             }
             update.run();
-        }).show();
+        }).create());
     }
 
     private Button libraryTab(LinearLayout tabs, String title, int index) {
@@ -539,10 +572,13 @@ public final class ReaderActivity extends Activity {
     }
 
     private ImageButton bookIcon(ReaderIcon.Kind kind, String description, Runnable click) {
+        ImageButton button = iconButton(kind, description, click);
+        bookTools.addView(button, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        return button;
+    }
+
+    private ImageButton iconButton(ReaderIcon.Kind kind, String description, Runnable click) {
         ImageButton button = new ImageButton(this, null, android.R.attr.borderlessButtonStyle);
-        FrameLayout iconBox = new FrameLayout(this);
-        bookTools.addView(iconBox, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        iconBox.addView(button, new FrameLayout.LayoutParams(-1, -1));
         button.setPadding(dp(12), dp(12), dp(12), dp(12));
         button.setScaleType(ImageView.ScaleType.FIT_CENTER);
         button.setImageDrawable(new ReaderIcon(kind));
@@ -579,8 +615,9 @@ public final class ReaderActivity extends Activity {
         readerPage.setVisibility(visibility);
         back.setVisibility(visibility);
         library.setVisibility(reading ? View.GONE : View.VISIBLE);
+        libraryMenu.setVisibility(reading ? View.GONE : View.VISIBLE);
         contents.setEnabled(ready);
-        bookmarks.setEnabled(ready);
+        bookMenu.setEnabled(ready);
         addBookmark.setEnabled(ready);
         bookInfo.setEnabled(ready);
         updateReadingChrome();
@@ -594,10 +631,9 @@ public final class ReaderActivity extends Activity {
     private void updateReadingChrome() {
         boolean reading = current != null;
         boolean hidden = reading && readingChromeHidden;
-        header.setVisibility(hidden ? View.GONE : View.VISIBLE);
-        bookTools.setVisibility(reading && !hidden ? View.VISIBLE : View.GONE);
-        screen.requestApplyInsets();
-        if (reading && ready) reader.evaluateJavascript("setEdgeReading(" + hidden + ")", null);
+        chrome.setVisibility(hidden ? View.GONE : View.VISIBLE);
+        bookTools.setVisibility(reading ? View.VISIBLE : View.GONE);
+        updateReadingInset();
         WindowInsetsController controller = getWindow().getDecorView().getWindowInsetsController();
         if (controller == null) return;
         if (hidden) {
@@ -606,6 +642,156 @@ public final class ReaderActivity extends Activity {
         } else {
             controller.show(WindowInsets.Type.statusBars());
         }
+    }
+
+    private void updateReadingInset() {
+        if (!ready || current == null) return;
+        int cameraInset = ((FrameLayout.LayoutParams) readerPage.getLayoutParams()).topMargin;
+        int covered = readingChromeHidden ? 0 : Math.max(0, chrome.getHeight() - cameraInset);
+        float inset = covered / getResources().getDisplayMetrics().density;
+        reader.evaluateJavascript("setReadingInset(" + inset + "," + readingChromeHidden + ")", null);
+    }
+
+    private void showMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(paletteContext(readingStyle()), anchor, Gravity.END);
+        if (anchor == bookMenu) {
+            menu.getMenu().add("Закладки").setOnMenuItemClickListener(item -> {
+                showBookmarks();
+                return true;
+            });
+        }
+        menu.getMenu().add("Настройки").setOnMenuItemClickListener(item -> {
+            showReadingSettings();
+            return true;
+        });
+        menu.show();
+    }
+
+    private ReadingStyle readingStyle() {
+        return new ReadingStyle(
+                savedStyleOption("readingMargin", DEFAULT_READING_STYLE.margin(), READING_MARGINS.length),
+                savedStyleOption("readingBackground", DEFAULT_READING_STYLE.background(), READING_PALETTES.length),
+                savedStyleOption("readingSpacing", DEFAULT_READING_STYLE.spacing(), READING_LINE_HEIGHTS.length));
+    }
+
+    private int savedStyleOption(String key, int fallback, int count) {
+        int value = store.getInt(key, fallback);
+        return value >= 0 && value < count ? value : fallback;
+    }
+
+    private Context paletteContext(ReadingStyle style) {
+        return new ContextThemeWrapper(this, READING_PALETTES[style.background()]);
+    }
+
+    private int paletteColor(ReadingStyle style) {
+        android.util.TypedValue value = new android.util.TypedValue();
+        paletteContext(style).getTheme().resolveAttribute(android.R.attr.colorBackground, value, true);
+        return value.data;
+    }
+
+    private String readingCss(ReadingStyle style) {
+        String color = String.format(Locale.ROOT, "#%06x", paletteColor(style) & 0xffffff);
+        return "--margin:" + READING_MARGINS[style.margin()] + "px;--paper:" + color
+                + ";--line-height:" + READING_LINE_HEIGHTS[style.spacing()];
+    }
+
+    private void applyPalette(ReadingStyle style) {
+        int color = paletteColor(style);
+        screen.setBackgroundColor(color);
+        chrome.setBackgroundColor(color);
+        reader.setBackgroundColor(color);
+    }
+
+    private void showDialog(AlertDialog dialog) {
+        dialog.show();
+        tintDialog(dialog, readingStyle());
+    }
+
+    private void tintDialog(AlertDialog dialog, ReadingStyle style) {
+        Window window = dialog.getWindow();
+        Drawable background = window.getDecorView().getBackground();
+        if (background != null) background.mutate().setTint(paletteColor(style));
+    }
+
+    private void showReadingSettings() {
+        ReadingStyle style = readingStyle();
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(24), dp(8), dp(24), dp(8));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Настройки чтения")
+                .setView(scroll).create();
+
+        SeekBar margins = styleOption(form, "Боковые поля", style.margin(), value -> {
+            ReadingStyle currentStyle = readingStyle();
+            applyReadingStyle(new ReadingStyle(value, currentStyle.background(), currentStyle.spacing()), dialog, false);
+        }, "Узкие", "Обычные", "Широкие");
+        SeekBar background = styleOption(form, "Фон приложения", style.background(), value -> {
+            ReadingStyle currentStyle = readingStyle();
+            applyReadingStyle(new ReadingStyle(currentStyle.margin(), value, currentStyle.spacing()), dialog, false);
+        }, "Кремовый", "Белый", "Сепия", "Светло-зелёный");
+        SeekBar spacing = styleOption(form, "Межстрочный интервал", style.spacing(), value -> {
+            ReadingStyle currentStyle = readingStyle();
+            applyReadingStyle(new ReadingStyle(currentStyle.margin(), currentStyle.background(), value), dialog, false);
+        }, "Компактный", "Обычный", "Увеличенный");
+
+        Button reset = button("Сбросить настройки", () -> {
+            margins.setProgress(DEFAULT_READING_STYLE.margin());
+            background.setProgress(DEFAULT_READING_STYLE.background());
+            spacing.setProgress(DEFAULT_READING_STYLE.spacing());
+            applyReadingStyle(DEFAULT_READING_STYLE, dialog, true);
+        });
+        reset.setTextSize(14);
+        form.addView(reset, new LinearLayout.LayoutParams(-1, dp(48)));
+        showDialog(dialog);
+    }
+
+    private void applyReadingStyle(ReadingStyle style, AlertDialog dialog, boolean resetSize) {
+        ReadingStyle previous = readingStyle();
+        SharedPreferences.Editor edit = store.edit().putInt("readingMargin", style.margin())
+                .putInt("readingBackground", style.background()).putInt("readingSpacing", style.spacing());
+        if (resetSize) edit.putInt("size", DEFAULT_TEXT_SIZE);
+        edit.apply();
+        if (previous.background() != style.background()) {
+            applyPalette(style);
+            tintDialog(dialog, style);
+        }
+        if (ready && current != null) {
+            String size = resetSize ? "," + DEFAULT_TEXT_SIZE : "";
+            reader.evaluateJavascript("setReadingStyle(" + JSONObject.quote(readingCss(style)) + size + ")",
+                    value -> scheduleSave());
+        }
+    }
+
+    private SeekBar styleOption(LinearLayout form, String label, int selection,
+                                IntConsumer changed, String... options) {
+        TextView heading = new TextView(this);
+        heading.setPadding(0, dp(12), 0, 0);
+        form.addView(heading);
+        SeekBar slider = new SeekBar(this);
+        slider.setId(View.generateViewId());
+        heading.setLabelFor(slider.getId());
+        slider.setMax(options.length - 1);
+        slider.setKeyProgressIncrement(1);
+        GradientDrawable tick = new GradientDrawable();
+        tick.setShape(GradientDrawable.RECTANGLE);
+        tick.setSize(dp(2), dp(9));
+        tick.setColor(Color.rgb(109, 91, 67));
+        slider.setTickMark(tick);
+        slider.setProgress(selection);
+        heading.setText(label + " · " + options[selection]);
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                heading.setText(label + " · " + options[value]);
+                if (fromUser) changed.accept(value);
+            }
+
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        form.addView(slider, new LinearLayout.LayoutParams(-1, dp(48)));
+        return slider;
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -705,7 +891,7 @@ public final class ReaderActivity extends Activity {
         AlertDialog dialog = listDialog("Книги в ZIP", entries.toArray(new String[0]), index ->
                 load(selection.withEntry(entries.get(index)), true));
         dialog.setOnCancelListener(window -> cancelImport(selection));
-        dialog.show();
+        showDialog(dialog);
     }
 
     private void cancelImport(Selection selection) {
@@ -772,10 +958,10 @@ public final class ReaderActivity extends Activity {
         requestedMark = null;
         open.setEnabled(true);
         if (current == null) store.edit().putBoolean("reading", false).apply();
-        new AlertDialog.Builder(this).setTitle("Книга недоступна")
+        showDialog(new AlertDialog.Builder(this).setTitle("Книга недоступна")
                 .setMessage(selection.label() + "\nВыберите файл заново, чтобы открыть книгу с сохранённой позицией и закладками.")
                 .setPositiveButton("Выбрать файл", (dialog, index) -> pickBook(new Relink(selection, bookmark)))
-                .setNegativeButton("Отмена", null).show();
+                .setNegativeButton("Отмена", null).create());
     }
 
     private void failed(Exception exception) {
@@ -786,8 +972,8 @@ public final class ReaderActivity extends Activity {
     }
 
     private void error(String message) {
-        new AlertDialog.Builder(this).setTitle("Не удалось открыть книгу")
-                .setMessage(message).setPositiveButton("ОК", null).show();
+        showDialog(new AlertDialog.Builder(this).setTitle("Не удалось открыть книгу")
+                .setMessage(message).setPositiveButton("ОК", null).create());
     }
 
     private void showBook(Selection selection, Book parsed, boolean imported) {
@@ -800,22 +986,22 @@ public final class ReaderActivity extends Activity {
         bookmarkPreview = requestedMark != null;
         JSONObject saved = bookmarkPreview ? requestedMark : position(selection);
         requestedMark = null;
-        int size = store.getInt("size", 20);
+        int size = store.getInt("size", DEFAULT_TEXT_SIZE);
+        ReadingStyle style = readingStyle();
         StringBuilder html = new StringBuilder("""
                 <!doctype html><html lang="ru"><head><meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
                 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
                 <style>
                 html { color-scheme: light; overflow-anchor: none; }
-                body { margin: 0; background: #fffdf8; color: #262420; font-family: sans-serif; line-height: 1.55; }
-                main { max-width: 39em; margin: auto; padding: 18px 28px 18px 22px; box-sizing: border-box; }
-                .edge-reading main { padding-top: 0; }
+                body { margin: 0; background: var(--paper); color: #262420; font-family: sans-serif; line-height: var(--line-height); }
+                main { max-width: 39em; margin: auto; padding: 18px calc(var(--margin) + 6px) 18px var(--margin); box-sizing: border-box; }
                 p, h2 { margin: 0 0 .76em; overflow-wrap: anywhere; }
                 h2 { font-size: 1.25em; font-weight: 650; }
                 .bookmark-mark { position: absolute; left: 0; width: 2px; background: #c04a47; pointer-events: none; }
                 </style></head>
                 """);
-        html.append("<body style=\"font-size:").append(size).append("px\" data-size=\"").append(size)
+        html.append("<body style=\"font-size:").append(size).append("px;").append(readingCss(style)).append("\" data-size=\"").append(size)
                 .append("\" data-block=\"").append(saved.optInt("block")).append("\" data-offset=\"")
                 .append(saved.optInt("offset")).append("\" data-marks=\"")
                 .append(markerPositions(selection)).append("\"><main>");
@@ -883,7 +1069,7 @@ public final class ReaderActivity extends Activity {
             return;
         }
         Selection selection = current;
-        reader.evaluateJavascript("snapshot()", result -> {
+        reader.evaluateJavascript("snapshot(" + bookmark + ")", result -> {
             if (isDestroyed() || selection != current) return;
             try {
                 JSONObject position = new JSONObject(result);
@@ -953,8 +1139,8 @@ public final class ReaderActivity extends Activity {
         if (!details.title.isBlank() && !current.label().equals(details.title)) {
             addInfoRow(rows, "Файл", current.label());
         }
-        new AlertDialog.Builder(this).setTitle("О книге").setView(scroll)
-                .setPositiveButton("Закрыть", null).show();
+        showDialog(new AlertDialog.Builder(this).setTitle("О книге").setView(scroll)
+                .setPositiveButton("Закрыть", null).create());
     }
 
     private Bitmap decodeCover(byte[] bytes) {
@@ -985,7 +1171,7 @@ public final class ReaderActivity extends Activity {
     }
 
     private void jump(int block, int offset) {
-        reader.evaluateJavascript("goTo(" + block + "," + offset + ")", value -> scheduleSave());
+        reader.evaluateJavascript("goTo(" + block + "," + offset + ",true)", value -> scheduleSave());
     }
 
     private void showContents() {
@@ -1019,15 +1205,15 @@ public final class ReaderActivity extends Activity {
             dialog.dismiss();
             showBookmarks();
         }), 24, 1));
-        dialog.show();
+        showDialog(dialog);
     }
 
     private void showList(String heading, String emptyMessage, String[] labels, Consumer<Integer> select) {
         if (labels.length == 0) {
-            new AlertDialog.Builder(this).setTitle(heading).setMessage(emptyMessage)
-                    .setPositiveButton("ОК", null).show();
+            showDialog(new AlertDialog.Builder(this).setTitle(heading).setMessage(emptyMessage)
+                    .setPositiveButton("ОК", null).create());
         } else {
-            listDialog(heading, labels, select).show();
+            showDialog(listDialog(heading, labels, select));
         }
     }
 

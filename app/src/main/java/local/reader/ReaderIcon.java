@@ -10,7 +10,7 @@ import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 
 final class ReaderIcon extends Drawable {
-    enum Kind { BOOKMARK, INFO }
+    enum Kind { BOOKMARK, INFO, MORE }
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Kind kind;
@@ -33,6 +33,12 @@ final class ReaderIcon extends Drawable {
             canvas.drawCircle(12, 12, 8.5f, paint);
             canvas.drawLine(12, 11, 12, 16, paint);
             canvas.drawPoint(12, 8, paint);
+        } else if (kind == Kind.MORE) {
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(12, 5, 2, paint);
+            canvas.drawCircle(12, 12, 2, paint);
+            canvas.drawCircle(12, 19, 2, paint);
+            paint.setStyle(Paint.Style.STROKE);
         } else {
             Path outline = new Path();
             outline.moveTo(6, 4);

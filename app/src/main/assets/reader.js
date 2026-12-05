@@ -1,7 +1,12 @@
 'use strict';
 
-const blocks = document.querySelectorAll('main > *');
+const main = document.querySelector('main');
+const blocks = main.children;
+let readingInset = 0;
+let readingPadding = 18;
+let appliedPadding = 18;
 let fontSize = Number(document.body.dataset.size);
+const readingStyle = document.body.style;
 let pinch = null;
 const range = document.createRange();
 let bookmarkPoints = JSON.parse(document.body.dataset.marks || '[]');
@@ -27,21 +32,25 @@ function firstMatching(count, predicate) {
     return low;
 }
 
-function position() {
-    const index = firstMatching(blocks.length, i => blocks[i].getBoundingClientRect().bottom > 1);
+function position(top = 0) {
+    const index = firstMatching(blocks.length, i => blocks[i].getBoundingClientRect().bottom > top + 1);
     if (index >= blocks.length) return [Math.max(0, blocks.length - 1), 0];
     const block = blocks[index];
     const length = block.firstChild.length;
-    const offset = firstMatching(length, i => characterRect(block, i).bottom > 1);
+    const offset = firstMatching(length, i => characterRect(block, i).bottom > top + 1);
     return offset < length ? [index, offset] : [Math.min(index + 1, blocks.length - 1), 0];
 }
 
-function goTo(block, offset) {
+function goTo(block, offset, visible = false) {
+    if (block === 0 && offset === 0) {
+        window.scrollTo(0, 0);
+        return;
+    }
     const element = blocks[Math.max(0, Math.min(blocks.length - 1, block))];
     if (!element) return;
     const rect = characterRect(element, Math.max(0, Math.min(element.firstChild.length - 1, offset)));
     const lineTop = rect.top - (parseFloat(getComputedStyle(element).lineHeight) - rect.height) / 2;
-    window.scrollBy(0, Math.floor(lineTop));
+    window.scrollBy(0, Math.floor(lineTop - (visible ? readingInset : 0)));
 }
 
 function renderBookmarkMarkers() {
@@ -68,21 +77,36 @@ function setBookmarkMarkers(points) {
     renderBookmarkMarkers();
 }
 
-function setEdgeReading(enabled) {
-    if (document.body.classList.contains('edge-reading') === enabled) return;
-    const main = document.querySelector('main');
-    const scrollY = window.scrollY;
-    const previousPadding = parseFloat(getComputedStyle(main).paddingTop);
-    document.body.classList.toggle('edge-reading', enabled);
-    if (scrollY > 0) {
-        const newPadding = parseFloat(getComputedStyle(main).paddingTop);
-        window.scrollTo(0, Math.max(0, scrollY + newPadding - previousPadding));
+function applyReadingInsetAtStart() {
+    if (window.scrollY !== 0 || readingPadding === appliedPadding) return;
+    main.style.paddingTop = readingPadding + 'px';
+    appliedPadding = readingPadding;
+    renderBookmarkMarkers();
+}
+
+function setReadingInset(inset, hidden) {
+    readingInset = inset;
+    readingPadding = hidden ? 8 : inset + 18;
+    applyReadingInsetAtStart();
+}
+
+window.addEventListener('scroll', applyReadingInsetAtStart);
+
+function setReadingStyle(css, size = fontSize) {
+    const [index, offset] = position();
+    const block = blocks[index];
+    const top = window.scrollY > 0 && block ? characterRect(block, offset).top : null;
+    fontSize = size;
+    readingStyle.cssText = 'font-size:' + size + 'px;' + css;
+    if (top !== null) {
+        const shift = characterRect(block, offset).top - top;
+        if (shift !== 0) window.scrollBy(0, shift);
     }
     renderBookmarkMarkers();
 }
 
-function snapshot() {
-    const [block, offset] = position();
+function snapshot(visible = false) {
+    const [block, offset] = position(visible ? readingInset : 0);
     const excerpt = blocks[block]?.textContent.slice(offset, offset + 100).trim() || '';
     return {block, offset, excerpt, size: fontSize};
 }
