@@ -13,6 +13,7 @@ final class LibraryPager extends ViewFlipper {
     private float startX;
     private float startY;
     private boolean tracking;
+    private boolean swipeEnabled = true;
 
     LibraryPager(Context context, IntConsumer select) {
         super(context);
@@ -21,7 +22,13 @@ final class LibraryPager extends ViewFlipper {
         swipeDistance = Math.max(2 * touchSlop, 48 * getResources().getDisplayMetrics().density);
     }
 
+    void setSwipeEnabled(boolean enabled) {
+        swipeEnabled = enabled;
+        if (!enabled) tracking = false;
+    }
+
     @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+        if (!swipeEnabled) return false;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 startX = event.getX();
@@ -46,6 +53,7 @@ final class LibraryPager extends ViewFlipper {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if (!swipeEnabled) return false;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_UP:
                 float delta = event.getX() - startX;

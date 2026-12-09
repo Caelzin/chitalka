@@ -7,6 +7,7 @@ import android.graphics.Paint;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityNodeInfo;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
@@ -16,13 +17,24 @@ final class ScrollThumb extends View {
     private final IntSupplier maximum;
     private final IntConsumer seek;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private float dragOffset;
+    private final IntConsumer dragFinished;
+    private final int touchSlop;
+    private int startOffset;
+    private float downY;
+    private boolean dragging;
 
     ScrollThumb(Context context, IntSupplier offset, IntSupplier maximum, IntConsumer seek) {
+        this(context, offset, maximum, seek, null);
+    }
+
+    ScrollThumb(Context context, IntSupplier offset, IntSupplier maximum, IntConsumer seek,
+                IntConsumer dragFinished) {
         super(context);
         this.offset = offset;
         this.maximum = maximum;
         this.seek = seek;
+        this.dragFinished = dragFinished;
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         setContentDescription("Прокрутка");
         setFocusable(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -65,33 +77,60 @@ final class ScrollThumb extends View {
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         int max = maximum.getAsInt();
-        if (max <= 0) return false;
         float length = thumbLength(max);
         float travel = trackLength() - length;
-        if (travel <= 0) return false;
         float y = event.getY();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (max <= 0 || travel <= 0) return false;
                 float top = thumbTop(max, length);
-                dragOffset = y >= top && y <= top + length ? y - top : length / 2;
+                boolean onThumb = y >= top && y <= top + length;
+                if (dragFinished != null) {
+                    float x = event.getX();
+                    if (!onThumb || x < getWidth() - dp(15) || x > getWidth() - dp(1)) return false;
+                } else if (!onThumb) {
+                    float fraction = (y - dp(4) - length / 2) / travel;
+                    seek.accept(Math.round(Math.max(0, Math.min(1, fraction)) * max));
+                }
+                downY = y;
+                startOffset = offset.getAsInt();
+                dragging = dragFinished == null;
                 getParent().requestDisallowInterceptTouchEvent(true);
                 setPressed(true);
-                break;
-            case MotionEvent.ACTION_MOVE:
-                break;
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                setPressed(false);
-                getParent().requestDisallowInterceptTouchEvent(false);
                 invalidate();
                 return true;
-            default:
+            case MotionEvent.ACTION_MOVE:
+                if (!isPressed()) return false;
+                if (Math.abs(y - downY) > touchSlop) dragging = true;
+                if (dragging && travel > 0) dragTo(y, travel, max);
                 return true;
+            case MotionEvent.ACTION_UP:
+                if (!isPressed()) return false;
+                if (dragFinished != null && dragging && travel > 0) dragTo(y, travel, max);
+                finishDrag();
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (isPressed()) finishDrag();
+                return true;
+            default:
+                return isPressed();
         }
-        float fraction = (y - dp(4) - dragOffset) / travel;
-        seek.accept(Math.round(Math.max(0, Math.min(1, fraction)) * max));
+    }
+
+    private void dragTo(float y, float travel, int max) {
+        int target = Math.round(startOffset + (y - downY) / travel * max);
+        seek.accept(Math.max(0, Math.min(max, target)));
+    }
+
+    private void finishDrag() {
+        setPressed(false);
+        getParent().requestDisallowInterceptTouchEvent(false);
+        if (dragFinished != null && dragging && offset.getAsInt() != startOffset) {
+            dragFinished.accept(startOffset);
+        }
+        dragging = false;
         invalidate();
-        return true;
     }
 
     @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
@@ -109,7 +148,9 @@ final class ScrollThumb extends View {
                 : action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ? -1 : 0;
         int max = maximum.getAsInt();
         if (direction == 0 || max <= 0) return super.performAccessibilityAction(action, arguments);
-        seek.accept(Math.max(0, Math.min(max, offset.getAsInt() + direction * getHeight())));
+        int previous = offset.getAsInt();
+        seek.accept(Math.max(0, Math.min(max, previous + direction * getHeight())));
+        if (dragFinished != null && offset.getAsInt() != previous) dragFinished.accept(previous);
         return true;
     }
 }

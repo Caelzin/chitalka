@@ -30,6 +30,49 @@ final class BookDetails {
     byte[] cover;
     final Map<String, List<String>> fields = new LinkedHashMap<>();
 
+    static String catalogDate(String value, boolean includeTime) {
+        if (value.isBlank()) return value;
+        var date = java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM);
+        var dateTime = java.time.format.DateTimeFormatter.ofLocalizedDateTime(
+                java.time.format.FormatStyle.MEDIUM, java.time.format.FormatStyle.SHORT);
+        try {
+            var timestamp = java.time.OffsetDateTime.parse(value);
+            return includeTime ? dateTime.format(timestamp.atZoneSameInstant(java.time.ZoneId.systemDefault()))
+                    : date.format(timestamp.toLocalDate());
+        } catch (java.time.format.DateTimeParseException ignored) {
+            try {
+                var timestamp = java.time.LocalDateTime.parse(value.replace(' ', 'T'));
+                return includeTime ? dateTime.format(timestamp) : date.format(timestamp.toLocalDate());
+            } catch (java.time.format.DateTimeParseException ignoredLocal) {
+                try {
+                    return date.format(java.time.LocalDate.parse(value));
+                } catch (java.time.format.DateTimeParseException ignoredDate) {
+                    return value;
+                }
+            }
+        }
+    }
+
+    static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " Б";
+        double size = bytes;
+        String unit = "";
+        for (String candidate : List.of("КБ", "МБ", "ГБ")) {
+            size /= 1024;
+            unit = candidate;
+            if (size < 1024) break;
+        }
+        var format = java.text.NumberFormat.getNumberInstance();
+        format.setMaximumFractionDigits(1);
+        return format.format(size) + " " + unit;
+    }
+
+    void include(BookDetails other) {
+        if (title.isBlank()) title = other.title;
+        if (cover == null) cover = other.cover;
+        other.fields.forEach((label, values) -> values.forEach(value -> add(label, value)));
+    }
+
     void readEpub(Document manifest) {
         Element metadata = manifest.selectFirst("metadata");
         if (metadata == null) return;
@@ -47,10 +90,16 @@ final class BookDetails {
             } else if (tag.equals("creator") || tag.equals("contributor")) {
                 String role = roles.getOrDefault("#" + node.id(), node.attr("opf:role"));
                 if (role.isBlank()) role = node.attr("role");
-                add(ROLES.getOrDefault(role, tag.equals("creator") ? "Автор" : "Участник"), node.text());
+                role = role.toLowerCase(Locale.ROOT);
+                role = role.substring(role.lastIndexOf('/') + 1);
+                add(ROLES.getOrDefault(role, role.equals("translator") ? "Переводчик"
+                        : tag.equals("creator") ? "Автор" : "Участник"), node.text());
             } else if (tag.equals("identifier") && (node.attr("opf:scheme").equalsIgnoreCase("ISBN")
                     || node.text().toLowerCase(Locale.ROOT).startsWith("urn:isbn:"))) {
                 add("ISBN", node.text().replaceFirst("(?i)^urn:isbn:", ""));
+            } else if (tag.equals("meta") && (node.attr("property").equals("dcterms:translator")
+                    || node.attr("name").equals("translator"))) {
+                add("Переводчик", node.hasAttr("content") ? node.attr("content") : node.text());
             } else if (node.attr("property").equals("belongs-to-collection")) {
                 add("Серия", node.text());
             } else {
@@ -117,6 +166,8 @@ final class BookDetails {
         title = document.title();
         for (Element node : document.select("head meta[content]")) {
             String name = node.attr("name").toLowerCase(Locale.ROOT);
+            if (name.isBlank()) name = node.attr("itemprop").toLowerCase(Locale.ROOT);
+            if (name.startsWith("dc.") || name.startsWith("dcterms.")) name = name.substring(name.indexOf('.') + 1);
             String content = node.attr("content");
             if (name.equals("author")) add("Автор", content);
             else add(LABELS.get(name), content);
@@ -136,7 +187,7 @@ final class BookDetails {
         return element == null ? "" : element.text();
     }
 
-    private void add(String label, String raw) {
+    void add(String label, String raw) {
         String value = raw.strip();
         if (label == null || value.isBlank()) return;
         if (value.length() > 8000) value = value.substring(0, 8000) + "…";
