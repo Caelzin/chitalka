@@ -95,6 +95,8 @@ public final class ReaderActivity extends Activity {
     private final Runnable positionSyncLater = this::syncOpenPosition;
     private long lastPositionSync;
     private String lastViewportPosition;
+    private String displayedSavedPosition;
+    private int resumeGeneration;
     private JSONObject searchOrigin;
     private static final String DAV_SETTINGS = "dav.settings";
     private static final String OPENED_BOOKS = "openedBooks";
@@ -324,7 +326,7 @@ public final class ReaderActivity extends Activity {
             }
         });
         reader.setOnTouchListener((view, event) -> {
-            if (pagedReading) handlePageTouch(event);
+            if (pagedReading) handlePageTouch(event, null);
             else readingTaps.onTouchEvent(event);
             if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) hideScrollUndo();
             if (event.getActionMasked() == MotionEvent.ACTION_UP
@@ -690,7 +692,7 @@ public final class ReaderActivity extends Activity {
         load(selection, false);
     }
 
-    private void handlePageTouch(MotionEvent event) {
+    private void handlePageTouch(MotionEvent event, PageJump jump) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN -> {
                 pageGesture = ready;
@@ -708,8 +710,9 @@ public final class ReaderActivity extends Activity {
                 pageGesture = false;
                 trackPageSwipe(event);
                 if (pageSwipeDirection != 0) {
-                    turnReadingPage(pageSwipeDirection);
-                } else if (!pageMoved) {
+                    if (jump == null) turnReadingPage(pageSwipeDirection);
+                    else jump.close(pageSwipeDirection);
+                } else if (!pageMoved && jump == null) {
                     float x = tapX(event);
                     float y = tapY(event);
                     float edge = PAGE_TAP_EDGES[tapZones()];
@@ -727,8 +730,11 @@ public final class ReaderActivity extends Activity {
         float horizontal = Math.abs(dx);
         float vertical = Math.abs(dy);
         pageMoved |= Math.max(horizontal, vertical) > dp(12);
-        if (pageSwipeDirection == 0 && horizontal >= dp(16) && horizontal >= 1.25f * vertical) {
+        if (pageSwipeDirection != 0) return;
+        if (horizontal >= dp(16) && horizontal >= 1.25f * vertical) {
             pageSwipeDirection = dx < 0 ? 1 : -1;
+        } else if (vertical >= dp(16) && vertical >= 1.25f * horizontal) {
+            pageSwipeDirection = dy < 0 ? 1 : -1;
         }
     }
 
@@ -749,6 +755,10 @@ public final class ReaderActivity extends Activity {
 
     private void turnReadingPage(int direction) {
         if (!ready || closingBook || !pagedReading) return;
+        if (!readingChromeHidden) {
+            readingChromeHidden = true;
+            updateReadingChrome();
+        }
         reader.evaluateJavascript("turnPage(" + direction + ")", result -> {
             if ("true".equals(result)) scheduleSave();
         });
@@ -801,6 +811,10 @@ public final class ReaderActivity extends Activity {
             pages = start.getInt("pages");
 
             overlay.setClickable(true);
+            overlay.setOnTouchListener((view, event) -> {
+                handlePageTouch(event, this);
+                return true;
+            });
             overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             int background = paletteColor(readingStyle());
             LinearLayout top = new LinearLayout(ReaderActivity.this);
@@ -865,6 +879,10 @@ public final class ReaderActivity extends Activity {
         }
 
         private void close() {
+            close(0);
+        }
+
+        private void close(int direction) {
             if (closing) return;
             closing = true;
             slider.setEnabled(false);
@@ -873,7 +891,12 @@ public final class ReaderActivity extends Activity {
                 if (isDestroyed()) return;
                 screen.removeView(overlay);
                 pageJump = null;
-                capture(false, null);
+                if (direction == 0) {
+                    capture(false, null);
+                } else {
+                    turnReadingPage(direction);
+                    scheduleSave();
+                }
             });
         }
     }
@@ -1675,6 +1698,47 @@ public final class ReaderActivity extends Activity {
         capture(false, () -> synchronizePosition(selection));
     }
 
+    private void refreshResumedPosition() {
+        Selection selection = current;
+        ReaderHttp.Server server = davServer();
+        if (!ready || selection == null || server == null || bookmarkPreview || pageJump != null) return;
+        int generation = resumeGeneration;
+        String key = "position:" + selection.key();
+        String viewport = lastViewportPosition;
+        if (viewport == null) return;
+        worker.execute(() -> {
+            JSONObject remote = readRemotePosition(server, key);
+            if (remote == null) return;
+            runOnUiThread(() -> {
+                if (!resumed || generation != resumeGeneration || selection != current
+                        || !ready || closingBook || bookmarkPreview || pageJump != null
+                        || isFinishing() || isDestroyed() || !server.equals(davServer())
+                        || !viewport.equals(lastViewportPosition)) return;
+                try {
+                    applyRemotePosition(key, remote);
+                    String saved = store.getString(key, null);
+                    if (saved == null || saved.equals(displayedSavedPosition)) return;
+                    JSONObject target = new JSONObject(saved);
+                    reader.evaluateJavascript("restoreSyncedPosition(" + viewport + "," + target + ")", result -> {
+                        if ("null".equals(result) || selection != current || isDestroyed()) return;
+                        try {
+                            JSONObject actual = new JSONObject(result);
+                            lastViewportPosition = viewportPosition(actual);
+                            displayedSavedPosition = saved;
+                            hideScrollUndo();
+                            updatePageCounter(actual.optInt("page"), actual.optInt("pages"));
+                            bookThumb.update();
+                        } catch (JSONException ignored) {
+                            // The reader can be reloaded before the script runs.
+                        }
+                    });
+                } catch (JSONException ignored) {
+                    // Keep the locally saved position if the remote entry is invalid.
+                }
+            });
+        });
+    }
+
     private void applyRemotePosition(String key, JSONObject remote) throws JSONException {
         if (remote == null || remote.isNull("value")) return;
         JSONObject position = new JSONObject(remote.getString("value"));
@@ -2168,7 +2232,7 @@ public final class ReaderActivity extends Activity {
                 } else {
                     parsed = readOrRestore(selection);
                 }
-                JSONObject remotePosition = readOpeningPosition(server, positionKey);
+                JSONObject remotePosition = readRemotePosition(server, positionKey);
                 runOnUiThread(() -> {
                     if (isDestroyed() || isFinishing()) {
                         if (imported) file.delete();
@@ -2196,7 +2260,7 @@ public final class ReaderActivity extends Activity {
         });
     }
 
-    private JSONObject readOpeningPosition(ReaderHttp.Server server, String key) {
+    private JSONObject readRemotePosition(ReaderHttp.Server server, String key) {
         if (server == null) return null;
         try {
             return LibrarySync.readPosition(server, key);
@@ -2273,6 +2337,7 @@ public final class ReaderActivity extends Activity {
         handler.removeCallbacks(saveLater);
         setControls();
         bookmarkPreview = requestedMark != null;
+        displayedSavedPosition = store.getString("position:" + selection.key(), null);
         JSONObject saved = bookmarkPreview ? requestedMark : position(selection);
         requestedMark = null;
         ReadingStyle style = readingStyle();
@@ -2415,15 +2480,20 @@ public final class ReaderActivity extends Activity {
     private SharedPreferences.Editor savePosition(Selection selection, JSONObject position,
                                                    SharedPreferences.Editor edit) throws JSONException {
         if (!bookmarkPreview) {
-            String saved = new JSONObject().put("block", position.getInt("block"))
-                    .put("offset", position.getInt("offset")).toString();
+            String saved = viewportPosition(position);
             // The displayed location may lag behind the last position received from another device.
             if (lastViewportPosition != null && !lastViewportPosition.equals(saved)) {
                 setSynced(edit, "position:" + selection.key(), saved);
+                displayedSavedPosition = saved;
             }
             lastViewportPosition = saved;
         }
         return edit;
+    }
+
+    private String viewportPosition(JSONObject position) throws JSONException {
+        return new JSONObject().put("block", position.getInt("block"))
+                .put("offset", position.getInt("offset")).toString();
     }
 
     private JSONArray markerPositions(Selection selection) {
@@ -2755,12 +2825,14 @@ public final class ReaderActivity extends Activity {
         super.onResume();
         resumed = true;
         checkCurrentCopy();
+        refreshResumedPosition();
         scheduleLibrarySync();
         schedulePositionSync();
     }
 
     @Override protected void onPause() {
         resumed = false;
+        resumeGeneration++;
         handler.removeCallbacks(syncLater);
         handler.removeCallbacks(positionSyncLater);
         handler.removeCallbacks(saveLater);

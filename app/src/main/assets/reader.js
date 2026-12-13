@@ -285,6 +285,13 @@ function snapshot(visible = false) {
     return {block, offset, excerpt, ...pageState()};
 }
 
+function restoreSyncedPosition(expected, target) {
+    const [block, offset] = position();
+    if (opening || block !== expected.block || offset !== expected.offset) return null;
+    goTo(target.block, target.offset);
+    return snapshot();
+}
+
 function restoreOpeningPosition() {
     if (!document.documentElement.clientWidth || !document.documentElement.clientHeight) return;
     if (paged) {
