@@ -54,7 +54,7 @@ public final class ReaderActivity extends Activity {
     private static final String LAST_LIBRARY_SYNC = "dav.lastLibrarySync";
     private static final int MIN_TEXT_SIZE = 12;
     private static final int MAX_TEXT_SIZE = 42;
-    private static final ReadingStyle DEFAULT_READING_STYLE = new ReadingStyle(1, 0, 1, false, 20);
+    private static final ReadingStyle DEFAULT_READING_STYLE = new ReadingStyle(1, 0, 1, false, 20, false);
     private static final int E_INK_BACKGROUND = 4;
     private static final int[] READING_MARGINS = {12, 22, 36};
     private static final int[] READING_PALETTES = {
@@ -62,6 +62,34 @@ public final class ReaderActivity extends Activity {
             R.style.ReaderPalette_Sepia, R.style.ReaderPalette_Green, R.style.ReaderPalette_White
     };
     private static final float[] PAGE_TAP_EDGES = {0f, .2f, .3f};
+    private enum TapAction {
+        NONE("Без действия"), PREVIOUS("Предыдущая страница"),
+        NEXT("Следующая страница"), MENU("Показать или скрыть панели");
+
+        final String label;
+
+        TapAction(String label) {
+            this.label = label;
+        }
+    }
+
+    private enum TapZone {
+        LEFT("Слева", "readingTapLeft", TapAction.PREVIOUS),
+        RIGHT("Справа", "readingTapRight", TapAction.NEXT),
+        BOTTOM("Снизу", "readingTapBottom", TapAction.NEXT),
+        CENTER("В центре", "readingTapCenter", TapAction.MENU);
+
+        final String label;
+        final String key;
+        final TapAction defaultAction;
+
+        TapZone(String label, String key, TapAction defaultAction) {
+            this.label = label;
+            this.key = key;
+            this.defaultAction = defaultAction;
+        }
+    }
+
     private static final String[] READING_LINE_HEIGHTS = {"1.35", "1.55", "1.8"};
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService catalogDownloadWorker = Executors.newSingleThreadExecutor();
@@ -123,7 +151,8 @@ public final class ReaderActivity extends Activity {
     private boolean pagedReading;
     private boolean pageGesture;
     private boolean pageMoved;
-    private int pageSwipeDirection;
+    private boolean systemEdgeGesture;
+    private final int[] screenLocation = new int[2];
     private float pageDownX;
     private float pageDownY;
     private static final long MAX_IMPORT_BYTES = 100 * 1024 * 1024L;
@@ -143,7 +172,7 @@ public final class ReaderActivity extends Activity {
         }
     }
 
-    private record ReadingStyle(int margin, int background, int spacing, boolean paged, int size) {}
+    private record ReadingStyle(int margin, int background, int spacing, boolean paged, int size, boolean paragraphIndent) {}
 
     private static final class ReaderView extends WebView {
         ReaderView(Context context) {
@@ -322,7 +351,9 @@ public final class ReaderActivity extends Activity {
             }
 
             @Override public boolean onSingleTapConfirmed(MotionEvent event) {
-                return toggleReadingMenu(tapX(event), tapY(event));
+                if (!ready || !hasWindowFocus() || !inMenuZone(tapX(event), tapY(event))) return false;
+                toggleReadingMenu();
+                return true;
             }
         });
         reader.setOnTouchListener((view, event) -> {
@@ -692,49 +723,83 @@ public final class ReaderActivity extends Activity {
         load(selection, false);
     }
 
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            systemEdgeGesture = false;
+            if (current != null) {
+                screen.getLocationOnScreen(screenLocation);
+                systemEdgeGesture = event.getRawY() - screenLocation[1] < chrome.getPaddingTop();
+            }
+        }
+        if (systemEdgeGesture) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                systemEdgeGesture = false;
+            }
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
     private void handlePageTouch(MotionEvent event, PageJump jump) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN -> {
-                pageGesture = ready;
+                pageGesture = ready && hasWindowFocus();
                 pageMoved = false;
-                pageSwipeDirection = 0;
                 pageDownX = event.getX();
                 pageDownY = event.getY();
             }
             case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> pageGesture = false;
             case MotionEvent.ACTION_MOVE -> {
-                if (pageGesture) trackPageSwipe(event);
+                if (pageGesture) {
+                    for (int i = 0; i < event.getHistorySize(); i++) {
+                        trackPageMovement(event.getHistoricalX(i), event.getHistoricalY(i));
+                    }
+                    trackPageMovement(event.getX(), event.getY());
+                }
             }
             case MotionEvent.ACTION_UP -> {
                 if (!pageGesture) return;
                 pageGesture = false;
-                trackPageSwipe(event);
-                if (pageSwipeDirection != 0) {
-                    if (jump == null) turnReadingPage(pageSwipeDirection);
-                    else jump.close(pageSwipeDirection);
+                trackPageMovement(event.getX(), event.getY());
+                int direction = pageTurnDirection(event.getX() - pageDownX, event.getY() - pageDownY);
+                if (direction != 0) {
+                    if (jump == null) turnReadingPage(direction);
+                    else jump.close(direction);
                 } else if (!pageMoved && jump == null) {
-                    float x = tapX(event);
-                    float y = tapY(event);
-                    float edge = PAGE_TAP_EDGES[tapZones()];
-                    if (y >= .8f || x > 1f - edge) turnReadingPage(1);
-                    else if (x < edge) turnReadingPage(-1);
-                    else toggleReadingMenu(x, y);
+                    handlePageTap(tapX(event), tapY(event));
                 }
             }
         }
     }
 
-    private void trackPageSwipe(MotionEvent event) {
-        float dx = event.getX() - pageDownX;
-        float dy = event.getY() - pageDownY;
+    private void trackPageMovement(float x, float y) {
+        pageMoved |= Math.max(Math.abs(x - pageDownX), Math.abs(y - pageDownY)) > dp(12);
+    }
+
+    private int pageTurnDirection(float dx, float dy) {
         float horizontal = Math.abs(dx);
         float vertical = Math.abs(dy);
-        pageMoved |= Math.max(horizontal, vertical) > dp(12);
-        if (pageSwipeDirection != 0) return;
-        if (horizontal >= dp(16) && horizontal >= 1.25f * vertical) {
-            pageSwipeDirection = dx < 0 ? 1 : -1;
-        } else if (vertical >= dp(16) && vertical >= 1.25f * horizontal) {
-            pageSwipeDirection = dy < 0 ? 1 : -1;
+        if (horizontal >= dp(16) && horizontal >= 1.25f * vertical) return dx < 0 ? 1 : -1;
+        if (vertical >= dp(16) && vertical >= 1.25f * horizontal) return dy < 0 ? 1 : -1;
+        return 0;
+    }
+
+    private void handlePageTap(float x, float y) {
+        float edge = PAGE_TAP_EDGES[tapZones()];
+        TapZone zone;
+        if (y >= .8f) zone = TapZone.BOTTOM;
+        else if (x > 1f - edge) zone = TapZone.RIGHT;
+        else if (x < edge) zone = TapZone.LEFT;
+        else if (inMenuZone(x, y)) zone = TapZone.CENTER;
+        else return;
+
+        switch (TapAction.values()[savedStyleOption(zone.key, zone.defaultAction.ordinal(),
+                TapAction.values().length)]) {
+            case PREVIOUS -> turnReadingPage(-1);
+            case NEXT -> turnReadingPage(1);
+            case MENU -> toggleReadingMenu();
+            case NONE -> {}
         }
     }
 
@@ -746,11 +811,13 @@ public final class ReaderActivity extends Activity {
         return event.getY() / Math.max(1, reader.getHeight());
     }
 
-    private boolean toggleReadingMenu(float x, float y) {
-        if (!ready || x < .3f || x > .7f || y < .35f || y > .65f) return false;
+    private boolean inMenuZone(float x, float y) {
+        return x >= .3f && x <= .7f && y >= .35f && y <= .65f;
+    }
+
+    private void toggleReadingMenu() {
         readingChromeHidden = !readingChromeHidden;
         updateReadingChrome();
-        return true;
     }
 
     private void turnReadingPage(int direction) {
@@ -1224,7 +1291,8 @@ public final class ReaderActivity extends Activity {
                 savedStyleOption("readingBackground", DEFAULT_READING_STYLE.background(), READING_PALETTES.length),
                 savedStyleOption("readingSpacing", DEFAULT_READING_STYLE.spacing(), READING_LINE_HEIGHTS.length),
                 pagedReading, Math.max(MIN_TEXT_SIZE,
-                        Math.min(MAX_TEXT_SIZE, store.getInt("size", DEFAULT_READING_STYLE.size()))));
+                        Math.min(MAX_TEXT_SIZE, store.getInt("size", DEFAULT_READING_STYLE.size()))),
+                store.getBoolean("readingParagraphIndent", DEFAULT_READING_STYLE.paragraphIndent()));
     }
 
     private int savedStyleOption(String key, int fallback, int count) {
@@ -1246,6 +1314,7 @@ public final class ReaderActivity extends Activity {
         String color = String.format(Locale.ROOT, "#%06x", paletteColor(style) & 0xffffff);
         return "--margin:" + READING_MARGINS[style.margin()] + "px;--paper:" + color
                 + ";--line-height:" + READING_LINE_HEIGHTS[style.spacing()]
+                + (style.paragraphIndent() ? ";--paragraph-gap:0;--paragraph-indent:2em" : "")
                 + (style.background() == E_INK_BACKGROUND ? ";--ink:#000;--mark:#000" : "");
     }
 
@@ -1289,7 +1358,7 @@ public final class ReaderActivity extends Activity {
                 int size = currentStyle.size() + step;
                 if (size < MIN_TEXT_SIZE || size > MAX_TEXT_SIZE) return;
                 applyReadingStyle(new ReadingStyle(currentStyle.margin(), currentStyle.background(),
-                        currentStyle.spacing(), currentStyle.paged(), size), dialog);
+                        currentStyle.spacing(), currentStyle.paged(), size, currentStyle.paragraphIndent()), dialog);
                 sizeLabel.setText("Размер текста · " + size);
             });
             adjust.setTextSize(20);
@@ -1306,12 +1375,12 @@ public final class ReaderActivity extends Activity {
             ReadingStyle currentStyle = readingStyle();
             if (currentStyle.paged() != checked) {
                 applyReadingStyle(new ReadingStyle(currentStyle.margin(), currentStyle.background(),
-                        currentStyle.spacing(), checked, currentStyle.size()), dialog);
+                        currentStyle.spacing(), checked, currentStyle.size(), currentStyle.paragraphIndent()), dialog);
             }
         });
         form.addView(pageMode, new LinearLayout.LayoutParams(-1, -2));
-        SeekBar zones = styleOption(form, "Боковые зоны листания", tapZones(),
-                value -> store.edit().putInt("readingTapZones", value).apply(), "Выкл.", "Узкие", "Широкие");
+        Button tapSettings = button("Зоны нажатия", this::showTapSettings);
+        form.addView(tapSettings, new LinearLayout.LayoutParams(-1, dp(48)));
         Switch volumeKeys = new Switch(this);
         volumeKeys.setText("Листать кнопками громкости");
         volumeKeys.setChecked(store.getBoolean("readingVolumeKeys", false));
@@ -1323,22 +1392,35 @@ public final class ReaderActivity extends Activity {
         SeekBar margins = styleOption(form, "Боковые поля", style.margin(), value -> {
             ReadingStyle currentStyle = readingStyle();
             applyReadingStyle(new ReadingStyle(value, currentStyle.background(), currentStyle.spacing(),
-                    currentStyle.paged(), currentStyle.size()), dialog);
+                    currentStyle.paged(), currentStyle.size(), currentStyle.paragraphIndent()), dialog);
         }, "Узкие", "Обычные", "Широкие");
         SeekBar background = styleOption(form, "Фон приложения", style.background(), value -> {
             ReadingStyle currentStyle = readingStyle();
             applyReadingStyle(new ReadingStyle(currentStyle.margin(), value, currentStyle.spacing(),
-                    currentStyle.paged(), currentStyle.size()), dialog);
+                    currentStyle.paged(), currentStyle.size(), currentStyle.paragraphIndent()), dialog);
         }, "Кремовый", "Белый", "Сепия", "Светло-зелёный", "Чёрно-белый (E Ink)");
         SeekBar spacing = styleOption(form, "Межстрочный интервал", style.spacing(), value -> {
             ReadingStyle currentStyle = readingStyle();
             applyReadingStyle(new ReadingStyle(currentStyle.margin(), currentStyle.background(),
-                    value, currentStyle.paged(), currentStyle.size()), dialog);
+                    value, currentStyle.paged(), currentStyle.size(), currentStyle.paragraphIndent()), dialog);
         }, "Компактный", "Обычный", "Увеличенный");
 
+        Switch paragraphIndent = new Switch(this);
+        paragraphIndent.setText("Красная строка без промежутков между абзацами");
+        paragraphIndent.setChecked(style.paragraphIndent());
+        paragraphIndent.setMinHeight(dp(48));
+        paragraphIndent.setOnCheckedChangeListener((view, checked) -> {
+            ReadingStyle currentStyle = readingStyle();
+            if (currentStyle.paragraphIndent() != checked) {
+                applyReadingStyle(new ReadingStyle(currentStyle.margin(), currentStyle.background(),
+                        currentStyle.spacing(), currentStyle.paged(), currentStyle.size(), checked), dialog);
+            }
+        });
+        form.addView(paragraphIndent, new LinearLayout.LayoutParams(-1, -2));
+
         Button reset = button("Сбросить настройки", () -> {
-            store.edit().remove("readingTapZones").remove("readingVolumeKeys").apply();
-            zones.setProgress(2);
+            resetTapSettings();
+            store.edit().remove("readingVolumeKeys").apply();
             volumeKeys.setChecked(false);
             margins.setProgress(DEFAULT_READING_STYLE.margin());
             background.setProgress(DEFAULT_READING_STYLE.background());
@@ -1346,22 +1428,74 @@ public final class ReaderActivity extends Activity {
             applyReadingStyle(DEFAULT_READING_STYLE, dialog);
             sizeLabel.setText("Размер текста · " + DEFAULT_READING_STYLE.size());
             pageMode.setChecked(DEFAULT_READING_STYLE.paged());
+            paragraphIndent.setChecked(DEFAULT_READING_STYLE.paragraphIndent());
         });
         reset.setTextSize(14);
         form.addView(reset, new LinearLayout.LayoutParams(-1, dp(48)));
         showDialog(dialog);
     }
 
+    private void showTapSettings() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(24), dp(8), dp(24), dp(8));
+        TextView hint = new TextView(this);
+        hint.setText("В постраничном режиме. Нижняя зона занимает пятую часть экрана, включая углы.");
+        form.addView(hint);
+        styleOption(form, "Ширина боковых зон", tapZones(),
+                value -> store.edit().putInt("readingTapZones", value).apply(), "Выкл.", "Узкие", "Широкие");
+        TapAction[] actions = TapAction.values();
+        String[] labels = new String[actions.length];
+        for (TapAction action : actions) labels[action.ordinal()] = action.label;
+        for (TapZone zone : TapZone.values()) {
+            TextView label = new TextView(this);
+            label.setText(zone.label);
+            label.setPadding(0, dp(8), 0, 0);
+            Spinner choice = new Spinner(this);
+            choice.setId(View.generateViewId());
+            label.setLabelFor(choice.getId());
+            ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_item, labels);
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            choice.setAdapter(adapter);
+            int fallback = zone.defaultAction.ordinal();
+            choice.setSelection(savedStyleOption(zone.key, fallback, actions.length));
+            choice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                    if (position != savedStyleOption(zone.key, fallback, actions.length)) {
+                        store.edit().putInt(zone.key, position).apply();
+                    }
+                }
+
+                @Override public void onNothingSelected(AdapterView<?> parent) {}
+            });
+            form.addView(label);
+            form.addView(choice, new LinearLayout.LayoutParams(-1, dp(48)));
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(form);
+        showDialog(new AlertDialog.Builder(this).setTitle("Зоны нажатия").setView(scroll)
+                .setPositiveButton("Готово", null)
+                .setNeutralButton("Сбросить", (dialog, button) -> resetTapSettings()).create());
+    }
+
+    private void resetTapSettings() {
+        SharedPreferences.Editor edit = store.edit().remove("readingTapZones");
+        for (TapZone zone : TapZone.values()) edit.remove(zone.key);
+        edit.apply();
+    }
+
     private void applyReadingStyle(ReadingStyle style, AlertDialog dialog) {
         ReadingStyle previous = readingStyle();
         boolean changedMode = previous.paged() != style.paged();
         if (previous.size() != style.size() || changedMode || previous.margin() != style.margin()
-                || previous.spacing() != style.spacing()) {
+                || previous.spacing() != style.spacing() || previous.paragraphIndent() != style.paragraphIndent()) {
             hideScrollUndo();
         }
         store.edit().putInt("readingMargin", style.margin())
                 .putInt("readingBackground", style.background()).putInt("readingSpacing", style.spacing())
-                .putBoolean("readingPaged", style.paged()).putInt("size", style.size()).apply();
+                .putBoolean("readingPaged", style.paged()).putInt("size", style.size())
+                .putBoolean("readingParagraphIndent", style.paragraphIndent()).apply();
         pagedReading = style.paged();
         if (changedMode) updateReadingMode();
         if (previous.background() != style.background()) {
@@ -1407,6 +1541,7 @@ public final class ReaderActivity extends Activity {
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) pageGesture = false;
         if (hasFocus && header != null) updateReadingChrome();
     }
 
@@ -2350,6 +2485,7 @@ public final class ReaderActivity extends Activity {
                 body { margin: 0; background: var(--paper); color: var(--ink, #262420); font-family: sans-serif; line-height: var(--line-height); }
                 main { max-width: 39em; margin: auto; padding: 8px calc(var(--margin) + 6px) 18px var(--margin); box-sizing: border-box; }
                 p, h2 { margin: 0 0 .76em; overflow-wrap: anywhere; }
+                p { margin-bottom: var(--paragraph-gap, .76em); text-indent: var(--paragraph-indent, 0); }
                 h2 { font-size: 1.25em; font-weight: 650; }
                 .bookmark-mark { position: absolute; left: 0; width: 2px; background: var(--mark, #c04a47); pointer-events: none; }
                 .paged { overflow: hidden; overscroll-behavior: none; touch-action: none; }

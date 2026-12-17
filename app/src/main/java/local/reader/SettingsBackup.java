@@ -25,11 +25,14 @@ final class SettingsBackup {
     private static final int TAG_SIZE = 16;
     private static final int MAX_BYTES = 512 * 1024;
     private static final int ITERATIONS = 310_000;
-    private static final Map<String, Class<?>> SETTINGS = Map.of(
-            "opds.catalogs", String.class, "dav.settings", String.class,
-            "size", Integer.class, "readingMargin", Integer.class, "readingBackground", Integer.class,
-            "readingSpacing", Integer.class, "readingPaged", Boolean.class,
-            "readingTapZones", Integer.class, "readingVolumeKeys", Boolean.class);
+    private static final Map<String, Class<?>> SETTINGS = Map.ofEntries(
+            Map.entry("opds.catalogs", String.class), Map.entry("dav.settings", String.class),
+            Map.entry("size", Integer.class), Map.entry("readingMargin", Integer.class),
+            Map.entry("readingBackground", Integer.class), Map.entry("readingSpacing", Integer.class),
+            Map.entry("readingPaged", Boolean.class), Map.entry("readingParagraphIndent", Boolean.class),
+            Map.entry("readingTapZones", Integer.class), Map.entry("readingVolumeKeys", Boolean.class),
+            Map.entry("readingTapLeft", Integer.class), Map.entry("readingTapRight", Integer.class),
+            Map.entry("readingTapBottom", Integer.class), Map.entry("readingTapCenter", Integer.class));
 
     private SettingsBackup() {}
 
